@@ -35,7 +35,7 @@
 
 ## Проверки
 
-- `npm test` (текущее дерево, 1.11.1): **603/603** на Node 20/22/24.
+- `npm test` (текущее дерево, 1.11.1): **612/612** на Node 20/22/24.
 - 1.6.0: 358 тестов (было 353, +5); 1.6.1: `lib/config.mjs` вынесен из
   `index.js` (324 строки), поведение без изменений.
 - 1.7.0: `lib/forwarding.mjs`, dead settings removed, state/outbox durability,
@@ -45,7 +45,7 @@
   435 тестов. Остаток P2 — `docs/p2-backlog.md`.
 - 1.9.0: P2 закрыт (дедуп, LRU, наблюдаемость, лимитер, dryRun, teardown) —
   490 тестов. 1.10.0: webhook-runtime/deliver/fs-safe, workspace store —
-  515 тестов. 1.11.1: 603 теста.
+  515 тестов. 1.11.1: 612 тестов.
 - `npm run check`: OK; `npm pack --dry-run`: 55 файлов (1.11.1).
 - Live hot-reload: `transport=webhook`, `webhookActive=true`, `webhookSubscribed=true`,
   `/max/webhook` → 401 без секрета, `/max-notify/settings.json` → 401 без cookie.

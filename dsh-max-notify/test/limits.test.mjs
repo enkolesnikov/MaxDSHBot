@@ -209,3 +209,206 @@ test('waitFor() estimates the refill delay without creating, refilling or evicti
   assert.equal(limiter.snapshot().chatBuckets, 2)
   limiter.stop()
 })
+
+// ---------------------------------------------------------------------------
+// 1.14: hard queue cap (reject instead of unbounded growth)
+// ---------------------------------------------------------------------------
+
+test('acquire rejects with MAX_LIMITER_QUEUE_FULL once maxQueue waiters are queued', async () => {
+  let time = 1_000_000
+  const limiter = createLimiter({ perChatPerSecond: 1, globalPerSecond: 1000, maxQueue: 2, now: () => time, logger: silent })
+  await limiter.acquire('chat') // consumes the only per-chat token
+  const first = limiter.acquire('chat')
+  const second = limiter.acquire('chat')
+  await tick()
+  assert.equal(limiter.snapshot().queueDepth, 2)
+  assert.equal(limiter.snapshot().maxQueue, 2, 'snapshot echoes the configured cap')
+
+  await assert.rejects(limiter.acquire('chat'), (error) => {
+    assert.equal(error.code, 'MAX_LIMITER_QUEUE_FULL')
+    assert.equal(error.retryable, true, 'callers (outbox) retry this failure')
+    assert.match(error.message, /queue is full/)
+    return true
+  })
+  assert.equal(limiter.snapshot().queueDepth, 2, 'a rejected acquire does not grow the queue')
+  assert.equal(limiter.snapshot().queueFull, 1)
+  assert.equal(limiter.snapshot().waits, 2, 'only admitted requests count as waiters')
+
+  // A freed slot admits the next request again.
+  time += 1000
+  limiter.pump()
+  await first
+  assert.equal(limiter.snapshot().queueDepth, 1)
+  const fourth = limiter.acquire('chat')
+  assert.equal(limiter.snapshot().queueDepth, 2)
+  const secondRejected = assert.rejects(second, /disposed/)
+  const fourthRejected = assert.rejects(fourth, /disposed/)
+  limiter.stop()
+  await Promise.all([secondRejected, fourthRejected])
+})
+
+test('documented option defaults match the implementation', () => {
+  const limiter = createLimiter({ logger: silent })
+  const snapshot = limiter.snapshot()
+  assert.equal(snapshot.perChatPerSecond, 2)
+  assert.equal(snapshot.globalPerSecond, 30)
+  assert.equal(snapshot.maxChatBuckets, 500)
+  assert.equal(snapshot.maxQueue, 1000)
+  limiter.stop()
+})
+
+test('the refill timer is kept while waiters are pending and cleared when the queue drains', async () => {
+  let time = 1_000_000
+  const limiter = createLimiter({ perChatPerSecond: 1, globalPerSecond: 100, now: () => time, logger: silent })
+  await limiter.acquire('chat') // consumes the only per-chat token
+  let resolved = false
+  const pending = limiter.acquire('chat').then(() => {
+    resolved = true
+  })
+  await tick()
+  assert.equal(limiter.snapshot().timerActive, true, 'a pending waiter keeps a refill timer')
+  assert.equal(resolved, false)
+
+  time += 1000
+  limiter.pump()
+  await pending
+  assert.equal(resolved, true)
+  assert.equal(limiter.snapshot().timerActive, false, 'an empty queue leaves no timer behind')
+  limiter.stop()
+})
+
+// ---------------------------------------------------------------------------
+// 1.14: O(n) selection must keep priority/FIFO fairness
+// ---------------------------------------------------------------------------
+
+test('linear-scan selection keeps critical-first and FIFO fairness', async () => {
+  let time = 1_000_000
+  const limiter = createLimiter({ perChatPerSecond: 1, globalPerSecond: 1000, now: () => time, logger: silent })
+  await limiter.acquire('a')
+  await limiter.acquire('b')
+  await limiter.acquire('c') // every chat starts depleted
+  const order = []
+  const first = limiter.acquire('a').then(() => order.push('first-a'))
+  const second = limiter.acquire('b').then(() => order.push('second-b'))
+  const third = limiter.acquire('a').then(() => order.push('third-a'))
+  const critical = limiter.acquire('c', PRIORITY.critical).then(() => order.push('critical-c'))
+  await tick()
+  assert.equal(limiter.snapshot().queueDepth, 4, 'all four wait for a refill')
+
+  time += 1000 // every bucket is eligible again
+  limiter.pump()
+  await tick()
+  assert.deepEqual(order, ['critical-c', 'first-a', 'second-b'], 'critical jumps ahead, then FIFO order')
+
+  // third-a shares a chat with first-a, so its per-chat budget is gone again.
+  time += 1000
+  limiter.pump()
+  await Promise.all([first, second, third, critical])
+  assert.deepEqual(order, ['critical-c', 'first-a', 'second-b', 'third-a'])
+  limiter.stop()
+})
+
+test('pump selects with a linear scan instead of sorting the wait queue', async () => {
+  let time = 1_000_000
+  const limiter = createLimiter({ perChatPerSecond: 50, globalPerSecond: 1, now: () => time, logger: silent })
+  await limiter.acquire(null) // exhausts the single global token
+  const pending = []
+  for (let index = 0; index < 200; index += 1) pending.push(limiter.acquire(`chat-${index % 5}`))
+  const settled = Promise.allSettled(pending)
+  await tick()
+  assert.equal(limiter.snapshot().queueDepth, 200)
+
+  const originalSort = Array.prototype.sort
+  let sortCalls = 0
+  Array.prototype.sort = function patchedSort(...args) {
+    sortCalls += 1
+    return originalSort.apply(this, args)
+  }
+  try {
+    time += 1000
+    limiter.pump()
+  } finally {
+    Array.prototype.sort = originalSort
+  }
+  assert.equal(sortCalls, 0, 'selection must not sort the queue')
+  assert.equal(limiter.snapshot().queueDepth, 199, 'exactly one request was admitted by the wake-up')
+  limiter.stop()
+  await settled
+})
+
+// ---------------------------------------------------------------------------
+// 1.14: LRU eviction must not reset an active chat's rate limit
+// ---------------------------------------------------------------------------
+
+test('eviction skips a chat that has queued waiters (soft overflow)', async () => {
+  let time = 1_000_000
+  const limiter = createLimiter({ perChatPerSecond: 1, globalPerSecond: 1000, maxChatBuckets: 1, now: () => time, logger: silent })
+  await limiter.acquire('active') // depleted
+  let resolved = false
+  const pending = limiter.acquire('active').then(() => {
+    resolved = true
+  })
+  await tick()
+  assert.equal(limiter.snapshot().queueDepth, 1)
+
+  await limiter.acquire('new-chat') // cannot evict the only bucket: it has a waiter
+  assert.equal(limiter.snapshot().chatBuckets, 2, 'soft overflow is preferred to resetting the rate limit')
+  await tick()
+  assert.equal(resolved, false, 'the active chat is still gated')
+
+  time += 1000
+  limiter.pump()
+  await pending
+  assert.equal(resolved, true)
+  limiter.stop()
+})
+
+test('a recently used chat keeps its rate limit after its bucket is evicted', async () => {
+  let time = 1_000_000
+  const limiter = createLimiter({ perChatPerSecond: 2, globalPerSecond: 100_000, maxChatBuckets: 2, now: () => time, logger: silent })
+  await limiter.acquire('hot')
+  await limiter.acquire('hot') // hot is depleted until t + 500ms
+  await limiter.acquire('cold')
+  await limiter.acquire('other') // evicts idle hot (LRU), but its token state is retired
+  assert.equal(limiter.snapshot().chatBuckets, 2)
+  assert.equal(limiter.snapshot().retiredChatBuckets, 1)
+
+  let resolved = false
+  const pending = limiter.acquire('hot').then(() => {
+    resolved = true
+  })
+  await tick()
+  assert.equal(resolved, false, 'the re-created bucket inherits the previous send time')
+  assert.equal(limiter.snapshot().queueDepth, 1)
+
+  time += 500
+  limiter.pump()
+  await pending
+  assert.equal(resolved, true)
+  limiter.stop()
+})
+
+test('an actively queued chat keeps its 2/s limit across 600 other chats', async () => {
+  let time = 1_000_000
+  const limiter = createLimiter({ perChatPerSecond: 2, globalPerSecond: 1_000_000, now: () => time, logger: silent })
+  await limiter.acquire('hot')
+  await limiter.acquire('hot') // next hot request must wait until t + 500ms
+  let resolved = false
+  const pending = limiter.acquire('hot').then(() => {
+    resolved = true
+  })
+  await tick()
+  assert.equal(limiter.snapshot().queueDepth, 1)
+
+  for (let index = 0; index < 600; index += 1) await limiter.acquire(`chat-${index}`)
+  await tick()
+  assert.equal(limiter.snapshot().chatBuckets, 500, 'the active chat keeps its bucket inside the bound')
+  assert.equal(limiter.snapshot().queueDepth, 1)
+  assert.equal(resolved, false, 'eviction pressure did not reset the hot chat budget')
+
+  time += 500
+  limiter.pump()
+  await pending
+  assert.equal(resolved, true)
+  limiter.stop()
+})

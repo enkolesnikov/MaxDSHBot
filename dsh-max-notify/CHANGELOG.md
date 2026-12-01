@@ -4,6 +4,37 @@ All notable changes to `dsh-max-notify` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.14.0] — 2026-12-02
+
+Эксплуатационный техдолг: лимитер, единый список настроек, тестовые фейки.
+
+### Fixed
+
+- **Лимитер:** жёсткий cap очереди (`maxQueue`, по умолчанию 1000) — при
+  переполнении `acquire()` отклоняет `MAX_LIMITER_QUEUE_FULL` с `retryable`,
+  вместо неограниченного роста памяти; выбор следующего запроса теперь O(n) без
+  сортировки на каждом шаге; eviction бакетов не сбрасывает лимит активного
+  чата (вытесняются только idle, токены retired-бакета восстанавливаются);
+  `snapshot().timerActive` для диагностики.
+- **Настройки:** один источник истины — `settingsValues()` и
+  `applyRuntimeSettings()` выводятся из `SETTINGS_KEYS`; удалены дублирующий
+  литерал, `SETTINGS_KEYS_ALLOWED` и мёртвые `voiceEndpoint`/`voiceModel`/
+  `autonomyEnabled`. Поведение известных ключей не изменилось.
+- **Тесты:** локальные `createFakeClient`/`tick`/`createFakeCtx` в bot/index/
+  observer заменены общими из `test/helpers/fakes.mjs`; index-тесты явно
+  убирают `getUpdates`, чтобы legacy poll-loop не оставлял ref-таймеры.
+
+### Docs
+
+- ROADMAP: актуальная версия, строка 1.11.1 перенесена в хронологию, добавлена
+  1.14; техдолг: закрыты пункты «лимитер», «конфиг», «тестовые фейки».
+- `docs/max-api-2026.md`: зафиксирована проверка 2026-12-02 — Bot API без
+  изменений, схема 0.0.34 (2026-11-10).
+
+### Tests
+
+612 тестов на Node 20/22/24, `REQUIRE_TLS_TESTS=1` — 0 skip.
+
 ## [1.13.0] — 2026-12-02
 
 Закрытие техдолга 24.11 (пункты 1–6).

@@ -1,28 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createObserver } from '../lib/observer.mjs'
-
-const tick = (ms = 10) => new Promise((resolve) => setTimeout(resolve, ms))
-
-async function waitFor(predicate, { timeoutMs = 1600, stepMs = 10 } = {}) {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    if (predicate()) return true
-    await tick(stepMs)
-  }
-  return predicate()
-}
-
-function createFakeClient() {
-  const sent = []
-  return {
-    sent,
-    async sendMessage(params) {
-      sent.push(params)
-      return { message: { body: { mid: `mid-${sent.length}` } } }
-    },
-  }
-}
+import { createFakeClient, tick, waitFor } from './helpers/fakes.mjs'
 
 function baseConfig(overrides = {}) {
   return {

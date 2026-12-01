@@ -82,9 +82,14 @@ const defaultUploadTypeFor = (filePath) => (/\.(png|jpe?g|gif|webp)$/i.test(Stri
  * memoized: Cordis calls a disposer once, but the plugin itself must survive a
  * second call during HMR, so tests may invoke it twice and assert no throw.
  *
- * @param {{services?: Record<string, unknown>}} [options]
+ * `sessionTitle` installs the minimal `sessionTitle` service shim used by
+ * header-formatting tests. `withEffect: false` mirrors a minimal/pre-fiber host
+ * context without an `effect` method: index.js deliberately leaves polling and
+ * teardown detached in that case, so tests of that wiring need the shape.
+ *
+ * @param {{services?: Record<string, unknown>, sessionTitle?: string, withEffect?: boolean}} [options]
  */
-export function createFakeCtx({ services = {} } = {}) {
+export function createFakeCtx({ services = {}, sessionTitle, withEffect = true } = {}) {
   const listeners = new Map()
   const logs = []
   const effects = []
@@ -96,7 +101,9 @@ export function createFakeCtx({ services = {} } = {}) {
     debug: log('debug'),
   }
   const ctx = {
-    get: (name) => services[name],
+    get: (name) =>
+      services[name] ??
+      (name === 'sessionTitle' && sessionTitle !== undefined ? { get: () => ({ title: sessionTitle }) } : undefined),
     logger: () => logger,
     on: (name, fn) => {
       const list = listeners.get(name) ?? []
@@ -107,14 +114,16 @@ export function createFakeCtx({ services = {} } = {}) {
         if (index >= 0) list.splice(index, 1)
       }
     },
-    effect: (fn) => {
+  }
+  if (withEffect) {
+    ctx.effect = (fn) => {
       const disposer = fn()
       const dispose = async () => {
         await disposer?.()
       }
       effects.push(dispose)
       return dispose
-    },
+    }
   }
   return {
     ctx,
@@ -140,6 +149,7 @@ export function createFakeCtx({ services = {} } = {}) {
  *  - `uploads`: params of every `uploadMedia`;
  *  - `edits`: params of every `editMessage`;
  *  - `answers`: `{callbackId, body}` of every `answerCallback`;
+ *  - `commands`: command menus passed to `setCommands`;
  *  - `deleted`: message ids passed to `deleteMessage`;
  *  - `actions`: `{chatId, action}` of every positional `sendAction(chatId, action)`;
  *  - `calls`: flat `[name, ...args]` log for the remaining endpoints.
@@ -156,6 +166,7 @@ export function createFakeClient(overrides = {}) {
   const calls = []
   const edits = []
   const answers = []
+  const commands = []
   const deleted = []
   const actions = []
   const record = (name, ...args) => calls.push([name, ...args])
@@ -166,6 +177,7 @@ export function createFakeClient(overrides = {}) {
     calls,
     edits,
     answers,
+    commands,
     deleted,
     actions,
     getMe: async () => {
@@ -189,8 +201,9 @@ export function createFakeClient(overrides = {}) {
       record('unsubscribeWebhook', url)
       return { ok: true }
     },
-    setCommands: async (commands) => {
-      record('setCommands', commands)
+    setCommands: async (list) => {
+      commands.push(list)
+      record('setCommands', list)
       return { ok: true }
     },
     sendMessage: async (params) => {

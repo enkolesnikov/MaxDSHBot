@@ -5,12 +5,18 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { format } from 'node:util'
+import {
+  createFakeClient as createSharedClient,
+  createFakeCtx as createSharedCtx,
+  tick,
+} from './helpers/fakes.mjs'
 
 // Keep test state away from the live plugin state file.
 process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'dsh-max-notify-test-home-'))
 
 const { apply, normalizeConfig, isTopLevelSession } = await import('../index.js')
 const { isTopLevelSession: isTopLevelSessionFromLib } = await import('../lib/session-kind.mjs')
+const { SETTINGS_KEYS } = await import('../lib/settings.mjs')
 
 // Isolate durable state/outbox per test: a queued item from one test must not
 // be retried by another test's plugin instance.
@@ -18,59 +24,32 @@ test.beforeEach(() => {
   rmSync(join(process.env.DSH_HOME, 'max-notify'), { recursive: true, force: true })
 })
 
-const tick = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms))
+// Index tests exercise the pre-fiber host context: `effect` is absent on purpose
+// (index.js only wires polling/teardown when the host provides it and otherwise
+// takes the legacy synchronous path), so the shared ctx is created without it.
+const createFakeCtx = (options = {}) => createSharedCtx({ withEffect: false, ...options })
 
-function createFakeCtx({ sessionTitle, services } = {}) {
-  const listeners = new Map()
-  const logs = []
-  const ctx = {
-    get: (name) =>
-      services?.[name] ??
-      (name === 'sessionTitle' && sessionTitle !== undefined ? { get: () => ({ title: sessionTitle }) } : undefined),
-    logger: () => ({
-      error: (...args) => logs.push(['error', ...args]),
-      warn: (...args) => logs.push(['warn', ...args]),
-      info: (...args) => logs.push(['info', ...args]),
-      debug: (...args) => logs.push(['debug', ...args]),
-    }),
-    on: (name, fn) => {
-      const list = listeners.get(name) ?? []
-      list.push(fn)
-      listeners.set(name, list)
-      return () => {}
-    },
-  }
-  return {
-    ctx,
-    logs,
-    emit: (name, ...args) => {
-      for (const fn of listeners.get(name) ?? []) fn(...args)
-    },
-    listenerCount: (name) => (listeners.get(name) ?? []).length,
-  }
-}
-
+/**
+ * Shared transport double plus the two contracts this file pins: an unexpected
+ * `getChat` throws (fail closed) and uploads answer with a local `tok-N` token.
+ */
 function createFakeClient({ getChat } = {}) {
-  const sent = []
   const uploads = []
-  return {
-    sent,
+  const client = createSharedClient({
     uploads,
     getChat: getChat ?? (async () => {
       throw new Error('getChat was not expected in this test')
     }),
-    uploadTypeFor(filePath) {
-      return /\.(png|jpe?g|gif|webp)$/i.test(String(filePath)) ? 'image' : 'file'
-    },
-    async uploadMedia({ filePath, type }) {
+    uploadMedia: async ({ filePath, type }) => {
       uploads.push({ filePath, type })
       return { token: `tok-${uploads.length}`, type }
     },
-    async sendMessage(params) {
-      sent.push(params)
-      return { message: { body: { mid: `mid-${sent.length}` } } }
-    },
-  }
+  })
+  // The pre-fiber context makes index.js start the plugin directly, and
+  // bot.start() only polls when `client.getUpdates` exists. The local double
+  // deliberately omitted that method so the poller stayed inert; keep it.
+  delete client.getUpdates
+  return client
 }
 
 function session(id = 'session-1', header = { cwd: '/path/to/MaxBot' }) {
@@ -833,6 +812,110 @@ test('the settings API route is registered and persists the overlay', async () =
   assert.equal(saved.applied.mode, 'mute')
   assert.equal(saved.applied.messageStyle, 'detailed')
   assert.equal(saved.applied.notifyJobs, true)
+})
+
+/** A valid value for one SETTINGS_KEYS entry; `alt` picks a different valid one. */
+function sampleSetting(definition, alt = false) {
+  switch (definition.type) {
+    case 'boolean':
+      return alt ? definition.default : !definition.default
+    case 'enum': {
+      const index = definition.values.indexOf(definition.default)
+      return definition.values[(index + (alt ? 2 : 1)) % definition.values.length]
+    }
+    case 'time':
+      return alt ? '18:45' : '07:30'
+    case 'quietHours':
+      return alt ? { start: '22:00', end: '06:30' } : { start: '09:00', end: '18:00' }
+    case 'integer':
+      return alt ? definition.min : definition.min + 1
+    case 'presets':
+      return alt ? [] : [{ label: 'Статус', prompt: 'покажи статус' }]
+    case 'string':
+      return alt ? 'alt-voice' : 'sample-voice'
+    default:
+      throw new Error(`unhandled settings type ${definition.type}`)
+  }
+}
+
+test('the settings API exposes and applies exactly the SETTINGS_KEYS allowlist', async () => {
+  const routes = []
+  const services = {
+    webServer: {
+      register(route) {
+        routes.push(route)
+        return () => {}
+      },
+    },
+    connection: {
+      requestRejection: () => undefined,
+    },
+  }
+  const { ctx } = createFakeCtx({ services })
+  const client = createFakeClient()
+  const rawConfig = { botToken: 't', chatId: '1', allowedUserIds: ['987654321'] }
+  for (const [key, definition] of Object.entries(SETTINGS_KEYS)) rawConfig[key] = sampleSetting(definition)
+  apply(ctx, rawConfig, { createClient: () => client })
+
+  const route = routes.find((item) => item.path === '/max-notify/settings.json')
+  assert.ok(route)
+
+  async function getSettings() {
+    const res = webhookResponse()
+    const req = new EventEmitter()
+    req.method = 'GET'
+    await route.handler(req, res)
+    assert.equal(res.statusCode, 200)
+    return JSON.parse(res.body)
+  }
+
+  async function postSettings(patch) {
+    const res = webhookResponse()
+    const req = new EventEmitter()
+    req.method = 'POST'
+    req.destroy = () => {}
+    setTimeout(() => {
+      req.emit('data', Buffer.from(JSON.stringify(patch)))
+      req.emit('end')
+    }, 10)
+    await route.handler(req, res)
+    return { status: res.statusCode, body: JSON.parse(res.body) }
+  }
+
+  // GET: exactly the allowlist, no diagnostics-only config fields, values live.
+  const initial = await getSettings()
+  assert.equal(initial.ok, true)
+  assert.deepEqual(Object.keys(initial.values).sort(), Object.keys(SETTINGS_KEYS).sort())
+  const expected = normalizeConfig(rawConfig)
+  for (const key of Object.keys(SETTINGS_KEYS)) {
+    assert.deepEqual(initial.values[key], expected[key], `GET value for ${key}`)
+  }
+  for (const key of ['voiceEndpoint', 'voiceModel', 'autonomyEnabled']) {
+    assert.equal(Object.hasOwn(initial.values, key), false, `${key} must not leak into the GUI draft`)
+  }
+
+  // POST: every allowlisted key is accepted, applied live and echoed back.
+  const patch = {}
+  for (const [key, definition] of Object.entries(SETTINGS_KEYS)) patch[key] = sampleSetting(definition, true)
+  patch.voiceEndpoint = 'https://voice.example.test/v1' // diagnostics-only: ignored
+  const posted = await postSettings(patch)
+  assert.equal(posted.status, 200)
+  assert.equal(posted.body.ok, true)
+  assert.equal(posted.body.restartRequired, false)
+  assert.deepEqual(Object.keys(posted.body.values).sort(), Object.keys(SETTINGS_KEYS).sort())
+  for (const key of Object.keys(SETTINGS_KEYS)) {
+    assert.deepEqual(posted.body.values[key], patch[key], `POST value for ${key}`)
+    assert.deepEqual(posted.body.applied[key], patch[key], `POST applied for ${key}`)
+  }
+  assert.equal(Object.hasOwn(posted.body.values, 'voiceEndpoint'), false)
+  assert.equal(Object.hasOwn(posted.body.applied, 'voiceEndpoint'), false)
+  assert.ok(posted.body.ignored.some((line) => line.includes('voiceEndpoint')))
+
+  const after = await getSettings()
+  assert.deepEqual(Object.keys(after.values).sort(), Object.keys(SETTINGS_KEYS).sort())
+  for (const key of Object.keys(SETTINGS_KEYS)) {
+    assert.deepEqual(after.values[key], patch[key], `GET after save for ${key}`)
+  }
 })
 
 test('a short final answer is also spoken when TTS is enabled', async () => {

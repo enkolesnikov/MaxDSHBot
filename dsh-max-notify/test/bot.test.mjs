@@ -3,41 +3,7 @@ import assert from 'node:assert/strict'
 import { normalizeConfig } from '../index.js'
 import { createBot } from '../lib/bot.mjs'
 import { createHealth } from '../lib/health.mjs'
-
-const tick = (ms = 10) => new Promise((resolve) => setTimeout(resolve, ms))
-
-async function waitFor(predicate, { timeoutMs = 1000, stepMs = 5 } = {}) {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    if (predicate()) return true
-    await tick(stepMs)
-  }
-  return predicate()
-}
-
-function createFakeClient() {
-  const sent = []
-  const callbacks = []
-  const commands = []
-  return {
-    sent,
-    callbacks,
-    commands,
-    async sendMessage(params) {
-      sent.push(params)
-      return { message: { body: { mid: `mid-${sent.length}` } } }
-    },
-    async answerCallback(callbackId, body) {
-      callbacks.push({ callbackId, body })
-    },
-    async setCommands(list) {
-      commands.push(list)
-    },
-    async getUpdates() {
-      return { updates: [], marker: 1 }
-    },
-  }
-}
+import { createFakeClient } from './helpers/fakes.mjs'
 
 function createMemoryState(initial = {}) {
   const sessions = { ...(initial.sessions ?? {}) }
@@ -246,7 +212,7 @@ test('quick-action callbacks continue and stop a session', async () => {
     },
     message: { recipient: { chat_id: 123456789 }, sender: { user_id: 1 } },
   })
-  assert.equal(client.callbacks[0].callbackId, 'cb-cont')
+  assert.equal(client.answers[0].callbackId, 'cb-cont')
   assert.deepEqual(calls.prompts, [{ sessionId: 'session-aaaaaaaa', text: 'продолжай' }])
 
   await bot.handleUpdate({
@@ -268,7 +234,7 @@ test('callbacks from a non-allowlisted user are rejected', async () => {
     callback: { callback_id: 'cb-x', payload: '{}', user: { user_id: 111 } },
     message: { recipient: { chat_id: 123456789 } },
   })
-  assert.equal(client.callbacks[0].body.notification, 'Нет доступа.')
+  assert.equal(client.answers[0].body.notification, 'Нет доступа.')
   assert.equal(calls.prompts.length, 0)
 })
 
@@ -290,7 +256,7 @@ test('a failing callback handler answers with an error notification and does not
 
   // The handler throws: the catch path must dismiss the MAX spinner.
   await bot.handleUpdate(callbackUpdate('cb-boom'))
-  assert.deepEqual(client.callbacks, [
+  assert.deepEqual(client.answers, [
     { callbackId: 'cb-boom', body: { notification: 'Ошибка обработки' } },
   ])
   assert.equal(logs.length, 1)
@@ -302,7 +268,7 @@ test('a failing callback handler answers with an error notification and does not
     throw new Error('answer failed')
   }
   await bot.handleUpdate(callbackUpdate('cb-boom-2'))
-  assert.equal(client.callbacks.length, 1)
+  assert.equal(client.answers.length, 1)
 })
 
 test('pollOnce primes the marker first and then processes new updates', async () => {
@@ -1160,7 +1126,7 @@ test('preset buttons prompt the session with the configured text', async () => {
     message: { recipient: { chat_id: 123456789 } },
   })
   assert.deepEqual(calls.prompts, [{ sessionId: 'session-aaaaaaaa', text: 'дай ещё вариант' }])
-  assert.equal(client.callbacks.at(-1).body.notification, '📨 Ещё вариант')
+  assert.equal(client.answers.at(-1).body.notification, '📨 Ещё вариант')
 })
 
 test('/budget shows budget and spend, /status includes the cost line', async () => {

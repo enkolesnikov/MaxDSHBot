@@ -763,47 +763,16 @@ export function apply(ctx, rawConfig = {}, deps = {}) {
     }
   }
 
-  const SETTINGS_KEYS_ALLOWED = new Set(Object.keys(SETTINGS_KEYS))
-
   function settingsValues() {
-    const values = {
-      mode: config.mode,
-      digestEnabled: config.digestEnabled,
-      digestTime: config.digestTime,
-      quietHours: config.quietHours,
-      notify: config.notify,
-      progress: config.progress,
-      typing: config.typing,
-      messageStyle: config.messageStyle,
-      notifySubagents: config.notifySubagents,
-      notifyJobs: config.notifyJobs,
-      notifyGoals: config.notifyGoals,
-      notifyErrors: config.notifyErrors,
-      todoProgress: config.todoProgress,
-      threads: config.threads,
-      tableFiles: config.tableFiles,
-      tableMaxFiles: config.tableMaxFiles,
-      approvalTimeoutMs: config.approvalTimeoutMs,
-      receiveFiles: config.receiveFiles,
-      nativeIncomingImages: config.nativeIncomingImages,
-      voiceTranscribe: config.voiceTranscribe,
-      voiceEndpoint: config.voiceEndpoint,
-      voiceModel: config.voiceModel,
-      voiceTts: config.voiceTts,
-      voiceTtsMode: config.voiceTtsMode,
-      voiceTtsVoice: config.voiceTtsVoice,
-      voiceTtsModel: config.voiceTtsModel,
-      voiceTtsMaxChars: config.voiceTtsMaxChars,
-      autonomyEnabled: config.autonomyEnabled,
-      buttonsPresets: config.buttonsPresets,
+    // Single source of truth: the GUI draft is exactly the allowlisted keys and
+    // reads the live config through the same property names. Diagnostics-only
+    // config fields (voiceEndpoint, voiceModel, autonomyEnabled, …) are not part
+    // of SETTINGS_KEYS and therefore cannot leak into the editable draft.
+    const values = {}
+    for (const key of Object.keys(SETTINGS_KEYS)) {
+      values[key] = config[key]
     }
-    // The GUI contract is SETTINGS_KEYS. Diagnostics-only fields above (voice
-    // endpoint/model, autonomyEnabled) must not leak into the editable draft.
-    const filtered = {}
-    for (const key of SETTINGS_KEYS_ALLOWED) {
-      if (key in values) filtered[key] = values[key]
-    }
-    return filtered
+    return values
   }
 
   function settingsStatus() {
@@ -945,25 +914,22 @@ export function apply(ctx, rawConfig = {}, deps = {}) {
 
   /** Apply allowlisted settings to the live config without a row restart. */
   function applyRuntimeSettings(values = {}) {
-    const safe = [
-      'mode', 'digestEnabled', 'digestTime', 'quietHours', 'notify', 'progress', 'typing',
-      'messageStyle', 'notifySubagents', 'notifyJobs', 'notifyGoals', 'notifyErrors', 'todoProgress',
-      'threads', 'tableFiles', 'tableMaxFiles', 'approvalTimeoutMs', 'receiveFiles',
-      'nativeIncomingImages', 'voiceTranscribe', 'voiceTts', 'voiceTtsMode', 'voiceTtsVoice',
-      'voiceTtsModel', 'voiceTtsMaxChars', 'buttonsPresets',
-    ]
+    // Same source of truth as settingsValues(): only keys declared in
+    // SETTINGS_KEYS are applied live; anything else (a stale overlay field or a
+    // direct call with an unknown key) still requires a row restart.
     const applied = {}
-    const restartRequired = []
-    for (const key of Object.keys(values)) {
-      if (!safe.includes(key)) {
-        restartRequired.push(key)
-        continue
-      }
+    let restartRequired = false
+    for (const key of Object.keys(SETTINGS_KEYS)) {
+      if (!Object.hasOwn(values, key)) continue
       config[key] = values[key]
       applied[key] = values[key]
+      // Mode is mirrored into the policy state, not just the config object.
       if (key === 'mode') state.setMode?.(values[key])
     }
-    return { applied, restartRequired: restartRequired.length > 0 }
+    for (const key of Object.keys(values)) {
+      if (!Object.hasOwn(SETTINGS_KEYS, key)) restartRequired = true
+    }
+    return { applied, restartRequired }
   }
 
   async function briefing() {

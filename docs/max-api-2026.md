@@ -1,7 +1,9 @@
 # MAX Bot API: что изменилось в 2026
 
 Короткая выжимка по официальной документации MAX, которая влияет на
-`dsh-max-notify`. Проверено **2026-11-24** по
+`dsh-max-notify`. Проверено **2026-12-02**: Bot API без изменений с ноября
+2026 (OpenAPI-схема **0.0.34** от 2026-11-10). Предыдущая проверка —
+**2026-11-24**; источники те же:
 [истории изменений API](https://dev.max.ru/docs-api/changelog-api),
 [общему описанию](https://dev.max.ru/docs-api/),
 [медиафайлам](https://dev.max.ru/docs-api/use-cases/sending-messages/media/) и
