@@ -17,6 +17,7 @@ export { formatBytes }
 
 const MAX_DIFF_BYTES = 1024 * 1024
 const MAX_SEND_BYTES = 25 * 1024 * 1024
+const DIFF_TRUNCATION_NOTICE = '\n… diff усечён\n'
 const defaultExecFile = promisify(execFile)
 
 const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.tiff', '.heic'])
@@ -33,6 +34,25 @@ export function classifyUploadType(filePath) {
 function errorText(error) {
   if (error instanceof Error && error.message !== '') return error.message
   return String(error ?? 'unknown error')
+}
+
+/**
+ * Cut a UTF-8 text so that its encoded size stays within `maxBytes`, never
+ * splitting a code point (a naive `String#slice` counts UTF-16 units and can
+ * leave a lone surrogate, which `Buffer.from(text, 'utf8')` turns into U+FFFD).
+ * @param {string} text
+ * @param {number} maxBytes
+ * @returns {string}
+ */
+function truncateUtf8(text, maxBytes) {
+  if (maxBytes <= 0) return ''
+  const encoded = Buffer.from(text, 'utf8')
+  if (encoded.length <= maxBytes) return text
+  let end = maxBytes
+  // Step back over UTF-8 continuation bytes (10xxxxxx) until the cut lands on
+  // the first byte of the next code point.
+  while (end > 0 && (encoded[end] & 0xc0) === 0x80) end -= 1
+  return encoded.subarray(0, end).toString('utf8')
 }
 
 /**
@@ -75,7 +95,18 @@ export async function runGitDiff({
   const bytes = Buffer.byteLength(diff, 'utf8')
   if (diff.trim() === '') return { ok: true, diff: '', truncated: false, bytes: 0, empty: true }
   if (bytes > limit) {
-    return { ok: true, diff: diff.slice(0, limit) + '\n… diff усечён\n', truncated: true, bytes, empty: false }
+    // Keep the returned text inside the byte budget: the notice itself takes
+    // bytes too, so only the remainder is available for the payload. It is
+    // decoded back from a code-point boundary, so the output is valid UTF-8.
+    const noticeBytes = Buffer.byteLength(DIFF_TRUNCATION_NOTICE, 'utf8')
+    const payload = truncateUtf8(diff, Math.max(0, limit - noticeBytes))
+    return {
+      ok: true,
+      diff: payload + DIFF_TRUNCATION_NOTICE,
+      truncated: true,
+      bytes,
+      empty: false,
+    }
   }
   return { ok: true, diff, truncated: false, bytes, empty: false }
 }

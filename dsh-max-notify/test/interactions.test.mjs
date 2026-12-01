@@ -192,6 +192,7 @@ test('an unanswered approval is rejected after the timeout', async () => {
   assert.equal(outcome, 'rejected')
   assert.ok(Date.now() - startedAt >= 25)
   assert.match(client.edits.at(-1).text, /таймаут/i)
+  assert.equal(audit.entries.length, 1)
   assert.deepEqual(audit.entries.at(-1), { tool: 'bash', outcome: 'rejected', source: 'timeout' })
 })
 
@@ -565,4 +566,169 @@ test('a null chatId target falls back to userId through the shared targetQuery',
   const deny = cardButtons(client)[1][0].payload
   await interactions.handleCallback({ callbackId: 'cb-deny', payload: deny })
   assert.equal(await outcomePromise, 'rejected')
+})
+
+// ── TD2: question timeout, zero-timeout cleanup, single settlement ─────────
+
+function questionRequest({ signal = new AbortController().signal, agent = { session: { id: 'session-q', header: {} } } } = {}) {
+  return {
+    agent,
+    questions: [{ id: 'q1', question: 'Какой вариант?', options: [{ label: 'A' }, { label: 'B' }] }],
+    signal,
+  }
+}
+
+function auditSpy() {
+  return {
+    entries: [],
+    approve(entry) {
+      this.entries.push({ kind: 'approval', ...entry })
+    },
+    question(entry) {
+      this.entries.push({ kind: 'question', ...entry })
+    },
+  }
+}
+
+test('an unanswered question expires after questionTimeoutMs and resolves unanswered', async () => {
+  const audit = auditSpy()
+  const { client, interactions } = makeInteractions({ questionTimeoutMs: 30, audit })
+  const startedAt = Date.now()
+  const answer = await awaitSettled(
+    interactions.handleQuestions(questionRequest(), () => new Promise(() => {})),
+    { label: 'MAX question timeout' },
+  )
+  assert.ok(Date.now() - startedAt >= 25)
+  assert.deepEqual(answer.answers, [{ id: 'q1', selected: [] }])
+  assert.match(client.edits.at(-1).text, /истёк/i)
+  assert.equal(audit.entries.length, 1)
+  assert.deepEqual(audit.entries[0], { kind: 'question', outcome: 'timeout', source: 'timeout', questions: 1 })
+  // The expired card is gone from the text index as well.
+  assert.equal(await interactions.tryAnswerText({ chatId: '123456789', text: 'поздно' }), false)
+})
+
+test('questions fall back to approvalTimeoutMs when questionTimeoutMs is unset', async () => {
+  const { client, interactions } = makeInteractions({ approvalTimeoutMs: 30 })
+  const answer = await awaitSettled(
+    interactions.handleQuestions(questionRequest(), () => new Promise(() => {})),
+    { label: 'MAX question fallback timeout' },
+  )
+  assert.deepEqual(answer.answers, [{ id: 'q1', selected: [] }])
+  assert.match(client.edits.at(-1).text, /истёк/i)
+})
+
+test('questionTimeoutMs: 0 disables only the question timer', async () => {
+  const { client, interactions } = makeInteractions({ questionTimeoutMs: 0, approvalTimeoutMs: 60000 })
+  const answerPromise = interactions.handleQuestions(questionRequest(), () => new Promise(() => {}))
+  await tick(80)
+  // No timer fired: the card is still valid and answerable by text.
+  assert.equal(client.edits.length, 0)
+  assert.equal(await interactions.tryAnswerText({ chatId: '123456789', text: 'вручную' }), true)
+  const answer = await answerPromise
+  assert.deepEqual(answer.answers, [{ id: 'q1', selected: [], custom: 'вручную' }])
+  assert.match(client.edits.at(-1).text, /Ответ отправлен из MAX/)
+})
+
+test('approvalTimeoutMs: 0 disables the timers but dispose still settles pending cards', async () => {
+  const audit = auditSpy()
+  const { client, interactions } = makeInteractions({ approvalTimeoutMs: 0, audit })
+  const approvalPromise = interactions.handleApproval(approvalRequest(), () => new Promise(() => {}))
+  const answerPromise = interactions.handleQuestions(questionRequest(), () => new Promise(() => {}))
+  await tick(80)
+  // Neither timer fired: both records are still pending.
+  assert.equal(client.sent.length, 2)
+  assert.equal(client.edits.length, 0)
+  const allow = client.sent[0].attachments[0].payload.buttons[0][0].payload
+
+  interactions.dispose()
+  assert.equal(await approvalPromise, 'cancelled')
+  const answer = await answerPromise
+  assert.deepEqual(answer.answers, [{ id: 'q1', selected: [] }])
+  // dispose settled and marked both cards stale exactly once.
+  assert.equal(client.edits.length, 2)
+  assert.match(client.edits[0].text, /перезагружен/i)
+  assert.match(client.edits[1].text, /перезагружен/i)
+  assert.equal(audit.entries.length, 0)
+  // Neither card is actionable after dispose.
+  assert.equal(await interactions.handleCallback({ callbackId: 'cb-late-a', payload: allow }), true)
+  assert.match(client.answers.at(-1).body.notification, /неактуально/)
+  assert.equal(await interactions.tryAnswerText({ chatId: '123456789', text: 'поздно' }), false)
+})
+
+test('an aborted approval writes exactly one audit entry and never fakes a MAX answer', async () => {
+  const audit = auditSpy()
+  const { client, interactions } = makeInteractions({ audit })
+  const controller = new AbortController()
+  let guiReject
+  const guiPromise = new Promise((resolve, reject) => {
+    guiReject = reject
+  })
+  const outcomePromise = interactions.handleApproval(
+    { ...approvalRequest(), signal: controller.signal },
+    () => guiPromise,
+  )
+  await tick()
+  const allow = client.sent[0].attachments[0].payload.buttons[0][0].payload
+
+  controller.abort()
+  // A click racing the abort is stale: it must not add an audit entry nor
+  // rewrite the cancelled card as if it had been answered in MAX.
+  assert.equal(await interactions.handleCallback({ callbackId: 'cb-late', payload: allow }), true)
+  assert.match(client.answers.at(-1).body.notification, /неактуально/)
+  guiReject(new Error('aborted'))
+  assert.equal(await outcomePromise, 'cancelled')
+
+  assert.equal(audit.entries.length, 1)
+  assert.deepEqual(audit.entries[0], { kind: 'approval', tool: 'bash', outcome: 'cancelled', source: 'abort' })
+  assert.equal(client.edits.length, 1)
+  assert.match(client.edits[0].text, /Отменено/)
+  assert.doesNotMatch(client.edits[0].text, /MAX\)/)
+})
+
+test('an aborted question writes exactly one audit entry and keeps the card honest', async () => {
+  const audit = auditSpy()
+  const { client, interactions } = makeInteractions({ audit })
+  const controller = new AbortController()
+  const answerPromise = interactions.handleQuestions(
+    questionRequest({ signal: controller.signal }),
+    () => new Promise(() => {}),
+  )
+  await tick()
+  const option = cardButtons(client)[0][0].payload
+
+  controller.abort()
+  assert.equal(await interactions.handleCallback({ callbackId: 'cb-late-q', payload: option }), true)
+  assert.match(client.answers.at(-1).body.notification, /неактуально/)
+
+  const answer = await answerPromise
+  assert.deepEqual(answer.answers, [{ id: 'q1', selected: [] }])
+  assert.equal(audit.entries.length, 1)
+  assert.deepEqual(audit.entries[0], { kind: 'question', outcome: 'cancelled', source: 'abort', questions: 1 })
+  assert.equal(client.edits.length, 1)
+  assert.match(client.edits[0].text, /отмен/i)
+  assert.doesNotMatch(client.edits[0].text, /Ответ отправлен из MAX/)
+})
+
+test('normal MAX approval and question flows still settle once and edit their cards', async () => {
+  const { client, interactions } = makeInteractions()
+  let guiResolve
+  const approvalPromise = interactions.handleApproval(
+    approvalRequest(),
+    () => new Promise((resolve) => {
+      guiResolve = resolve
+    }),
+  )
+  await tick()
+  await interactions.handleCallback({ callbackId: 'cb-approve', payload: cardButtons(client)[0][0].payload })
+  assert.equal(await approvalPromise, 'allowed-once')
+  assert.match(client.edits.at(-1).text, /Разрешено \(MAX\)/)
+  guiResolve('rejected')
+  await tick()
+
+  const answerPromise = interactions.handleQuestions(questionRequest(), () => new Promise(() => {}))
+  await tick()
+  await interactions.handleCallback({ callbackId: 'cb-answer', payload: cardButtons(client)[0][0].payload })
+  const answer = await answerPromise
+  assert.deepEqual(answer.answers, [{ id: 'q1', selected: ['A'] }])
+  assert.match(client.edits.at(-1).text, /Ответ отправлен из MAX/)
 })

@@ -107,19 +107,19 @@ What v1.11 changed in the client:
 - Full P2 closure: index 2018→1711 lines (as of 1.10; 1705 in 1.11.1),
   webhook-runtime/deliver/fs-safe modules, single workspace store, 0700 dirs,
   warn logs, shared test fakes, CDN test.
-- 568 tests on Node 20/22/24 (current tree; 515 at 1.10).
+- 603 tests on Node 20/22/24 (current tree; 515 at 1.10).
 
 ## Tech-debt 1.9
 
 - P2 audit 17.11: dedupe, LRU caches, observability, limiter, transport,
   config validation, full dryRun, teardown tests, CI TLS requirement.
-- 568 tests on Node 20/22/24 (current tree; 490 at 1.9).
+- 603 tests on Node 20/22/24 (current tree; 490 at 1.9).
 
 ## Tech-debt 1.8
 
 - P1 audit 17.11: webhook byte caps + redaction, deliverable path boundary,
   strict autonomy matching, outbox race, lifecycle/HMR, CI leak guard.
-- 568 tests on Node 20/22/24 (current tree; 435 at 1.8).
+- 603 tests on Node 20/22/24 (current tree; 435 at 1.8).
 
 ## Tech-debt 1.7
 
@@ -212,7 +212,7 @@ tarball (`npm pack`, 55 files).
 | `tools/webhook.mjs` | `status` / `subscribe` / `unsubscribe` CLI |
 | `README.md`, `CHANGELOG.md`, `LICENSE` | docs and MIT license |
 | `install.sh` | **repo only** (not in the npm tarball): `dsh plugin --profile <p> add link:<dir>` |
-| `test/*.test.mjs` | **repo only** (not shipped): `node --test`, 568 tests |
+| `test/*.test.mjs` | **repo only** (not shipped): `node --test`, 603 tests |
 
 ## Config
 
@@ -259,6 +259,7 @@ Set in `cordis.patch.yml` (or override the row by id from the profile's own
 | `outboxEnabled` / `outboxMaxItems` / `outboxTtlHours` | `true` / `200` / `48` | Durable queue for undelivered messages |
 | `ratePerChatPerSecond` / `rateGlobalPerSecond` | `2` / `30` | Global MAX API rate limiter |
 | `approvalTimeoutMs` | `120000` | Reject an unanswered approval after this timeout (`0` = wait forever) |
+| `questionTimeoutMs` | falls back to `approvalTimeoutMs` | Expire an unanswered agent question (`0` = no timer; pending is still cleaned on dispose) |
 | `approvalRememberTools` / `approvalRememberMs` | `[]` / `3600000` | Tools for which «allow and remember» is offered, and its TTL |
 | `allowUnlistedUsers` | `false` | Allow remote control without an allowlist (unsafe) |
 | `incomingPerMinute` / `incomingBurst` | `30` / `10` | Incoming flood protection |

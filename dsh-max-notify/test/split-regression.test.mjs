@@ -22,6 +22,10 @@
  *     fall the transport label back to polling (honest `/health`);
  *  7. an HMR overlap disposes the old runtime without unsubscribing the MAX URL
  *     that a newer live runtime still owns (process-wide live-runtime registry).
+ *  8. the drain atomically takes the head BEFORE awaiting: an in-flight update
+ *     is out of the queue (so it neither counts against the caps nor can its
+ *     neighbours be shifted away after the await) and a failure requeues /
+ *     dead-letters exactly the taken entry.
  *
  * Everything is faked: no network, no live DSH host, no real MAX bot.
  */
@@ -229,13 +233,16 @@ test('webhook accept is durable: save happens before 200, route is registered, r
     assert.equal(first.queueOnDisk.length, 1, 'the accepted update must already be on disk at response time')
     assert.equal(first.queueOnDisk[0].update.id, 1)
 
-    // The drain loop is parked in applyUpdate: a replay while the update is
-    // still queued must not enqueue it twice.
-    const whileQueued = webhookResponse()
-    await route.handler(webhookRequest({ secret: WEBHOOK_SECRET, update }), whileQueued)
-    assert.equal(whileQueued.statusCode, 200)
-    assert.equal(state.getWebhookQueue().length, 1)
-    assert.deepEqual(events, ['save', 'respond'], 'a duplicate in the queue must not cause another save')
+    // The drain loop is parked in applyUpdate with the update already TAKEN out
+    // of the durable queue. A replay delivered mid-flight must not be enqueued
+    // again: the runtime matches it against the in-flight key.
+    await waitFor(() => gated.applied.length === 1, { label: 'first update parked in the drain' })
+    assert.equal(state.getWebhookQueue().length, 0, 'the in-flight head must already be out of the durable queue')
+    const whileProcessing = webhookResponse()
+    await route.handler(webhookRequest({ secret: WEBHOOK_SECRET, update }), whileProcessing)
+    assert.equal(whileProcessing.statusCode, 200)
+    assert.equal(state.getWebhookQueue().length, 0, 'a replay of the in-flight update must not be enqueued twice')
+    assert.deepEqual(events, ['save', 'respond'], 'a duplicate in flight must not cause another durable save')
 
     // Let the parked drain finish: the queue is persisted empty and processed.
     gated.release()
@@ -535,9 +542,17 @@ test('queue overflow is visible: warn, audit drop and health counter', async () 
     assert.equal(runtime.registerWebhook(webServer, fake.ctx), true)
     const bigUpdate = (n) => ({ update_type: 'message_created', text: `${n}`.padEnd(40_000, 'x') })
     await runtime.acceptWebhookUpdate(bigUpdate(1))
-    // The drain is parked on the first update, so the second push must evict it.
+    // The drain is parked on update 1, which the atomic take already removed
+    // from the queue. Pushing updates 2 and 3 (~40 KiB each) now overflows the
+    // 64 KiB byte cap by the *queued* bytes only: update 2 is evicted, while the
+    // in-flight update 1 (already being processed) and the newest update 3 live.
     await waitFor(() => gated.applied.length === 1, { label: 'first update parked in the drain' })
     await runtime.acceptWebhookUpdate(bigUpdate(2))
+    await runtime.acceptWebhookUpdate(bigUpdate(3))
+
+    const queued = state.getWebhookQueue()
+    assert.equal(queued.length, 1, 'the byte cap must keep exactly the newest queued update')
+    assert.ok(String(queued[0].update.text).startsWith('3'), 'the newest queued update must survive the overflow')
 
     const drops = audit.writes.filter((entry) => entry.kind === 'webhook' && entry.action === 'drop')
     assert.equal(drops.length, 1, 'a queue-cap eviction must be audited')
@@ -553,6 +568,117 @@ test('queue overflow is visible: warn, audit drop and health counter', async () 
   } finally {
     gated.release()
     await tick(40)
+    runtime.dispose()
+    await fake.disposeEffects()
+    state.dispose()
+  }
+})
+
+test('an in-flight webhook head does not consume queue capacity: newer updates survive and run once', async () => {
+  const stateFile = join(TEST_HOME, 'inflight-cap-state.json')
+  const gated = createGatedBot()
+  const harness = createWebhookHarness({
+    stateFile,
+    bot: gated.bot,
+    config: {
+      webhookQueueMax: 2,
+      webhookQueueBytesMax: 8 * 1024 * 1024,
+    },
+  })
+  gated.bindState(harness.state)
+  const { runtime, state, health, audit, fake, webServer } = harness
+  try {
+    assert.equal(runtime.registerWebhook(webServer, fake.ctx), true)
+    await runtime.acceptWebhookUpdate({ id: 1, update_type: 'message_created' })
+    await waitFor(() => gated.applied.length === 1, { label: 'head parked in the drain' })
+    assert.equal(state.getWebhookQueue().length, 0, 'the parked head is out of the queue, so it cannot fill the cap')
+
+    // With a 2-entry cap: the old drain kept update 1 queued, so accepting 3
+    // updates evicted update 1 and the post-await shift() silently removed
+    // update 2. The atomic take leaves room for both updates 2 and 3.
+    await runtime.acceptWebhookUpdate({ id: 2, update_type: 'message_created' })
+    await runtime.acceptWebhookUpdate({ id: 3, update_type: 'message_created' })
+    assert.equal(
+      audit.writes.filter((entry) => entry.kind === 'webhook' && entry.action === 'drop').length,
+      0,
+      'no accepted update may be evicted: the in-flight head does not hold queue capacity',
+    )
+    assert.deepEqual(state.getWebhookQueue().map((entry) => entry.update.id), [2, 3])
+
+    gated.release()
+    await waitFor(() => state.getWebhookQueue().length === 0 && gated.applied.length === 3, {
+      label: 'drain of the queued updates',
+    })
+    assert.deepEqual(gated.applied.map((update) => update.id), [1, 2, 3], 'every accepted update must be processed exactly once')
+    assert.equal(state.getWebhookQueueBytes(), 0, 'byte accounting must return to zero after a full drain')
+    assert.equal(health.snapshot().webhookQueueDepth, 0)
+  } finally {
+    gated.release()
+    await tick(40)
+    runtime.dispose()
+    await fake.disposeEffects()
+    state.dispose()
+  }
+})
+
+test('a failing webhook update requeues only itself and dead-letters after 3 attempts', async () => {
+  const stateFile = join(TEST_HOME, 'dead-letter-state.json')
+  const applied = []
+  const bot = {
+    updateKey: (update) => `id:${update.id}`,
+    applyUpdate: async (update) => {
+      applied.push(update.id)
+      if (update.id === 1) throw new Error('poison payload')
+      return true
+    },
+    stopPolling: () => {},
+  }
+  const harness = createWebhookHarness({ stateFile, bot })
+  const { runtime, state, audit, logger, fake, webServer } = harness
+  try {
+    assert.equal(runtime.registerWebhook(webServer, fake.ctx), true)
+    await runtime.acceptWebhookUpdate({ id: 1, update_type: 'message_created' })
+    await runtime.acceptWebhookUpdate({ id: 2, update_type: 'message_created' })
+
+    // The first accept starts a drain; the second accept pushes update 2 behind
+    // the requeued poison head and (because it starts a fresh drain) retries it
+    // once more. Only the taken entry may be bumped and put back at the front.
+    await waitFor(
+      () => {
+        const queued = state.getWebhookQueue()
+        return queued.length === 2 && queued[0]?.attempts === 2 && queued[1]?.key === 'id:2'
+      },
+      { label: 'poison update requeued twice' },
+    )
+    assert.deepEqual(state.getWebhookQueue().map((entry) => entry.key), ['id:1', 'id:2'])
+    assert.equal(state.getWebhookQueue()[1].attempts, undefined, 'the following entry must never be touched')
+    assert.equal(
+      JSON.parse(readFileSync(stateFile, 'utf8')).webhookQueue[0].attempts,
+      2,
+      'the attempt bump must be saved immediately, before the next retry',
+    )
+
+    await tick(20) // let the running drain pass leave its finally block
+    assert.equal(audit.writes.filter((entry) => entry.action === 'dead-letter').length, 0, 'two failures are not a dead letter')
+
+    // Third failure: the poison update is dead-lettered and dropped; the next
+    // queued update is then processed normally, exactly once.
+    await runtime.drainWebhookQueue()
+    assert.deepEqual(applied, [1, 1, 1, 2], 'the poison update fails 3 times and the next update runs exactly once')
+    assert.equal(state.getWebhookQueue().length, 0)
+    const deadLetters = audit.writes.filter((entry) => entry.action === 'dead-letter')
+    assert.equal(deadLetters.length, 1, 'exactly the third failure dead-letters the update')
+    assert.equal(deadLetters[0].attempts, 3)
+    assert.equal(deadLetters[0].error, 'poison payload')
+    assert.equal(deadLetters[0].update, '[redacted update]', 'the dead-letter audit must carry the redacted update')
+    assert.ok(
+      logger.logs.some(
+        ([level, message, attempts]) =>
+          level === 'error' && String(message).includes('dropping poison webhook update') && attempts === 3,
+      ),
+      'the dead letter must be logged as an error',
+    )
+  } finally {
     runtime.dispose()
     await fake.disposeEffects()
     state.dispose()

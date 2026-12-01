@@ -59,6 +59,49 @@ test('runGitDiff reports empty, truncated and non-git cases', async () => {
   assert.match(failed.error, /git-репозиторий/)
 })
 
+test('runGitDiff enforces the byte cap on Cyrillic text without breaking UTF-8', async () => {
+  const stdout = 'привет мир\n'.repeat(120) // 19 UTF-8 bytes per line
+  assert.ok(Buffer.byteLength(stdout, 'utf8') > 200)
+  const result = await runGitDiff({
+    cwd,
+    maxBytes: 200,
+    execFileImpl: async () => ({ stdout }),
+  })
+  assert.equal(result.ok, true)
+  assert.equal(result.truncated, true)
+  assert.equal(result.empty, false)
+  assert.equal(result.bytes, Buffer.byteLength(stdout, 'utf8'), 'bytes reports the full original size')
+  assert.ok(
+    Buffer.byteLength(result.diff, 'utf8') <= 200,
+    `returned diff must respect the byte cap, got ${Buffer.byteLength(result.diff, 'utf8')}`,
+  )
+  assert.match(result.diff, /усечён/)
+  // Valid UTF-8: no replacement character and a loss-free encode/decode round-trip.
+  assert.equal(result.diff.includes('\uFFFD'), false)
+  assert.equal(Buffer.from(result.diff, 'utf8').toString('utf8'), result.diff)
+  // The payload before the notice contains whole code points only.
+  const body = result.diff.split('\n… diff усечён')[0]
+  assert.ok(body.length > 0)
+  for (const char of body) assert.ok('привет мир\n'.includes(char), `broken code point ${JSON.stringify(char)}`)
+})
+
+test('runGitDiff never splits an astral code point when truncating', async () => {
+  const stdout = '😀'.repeat(20) // 4 UTF-8 bytes per emoji
+  const result = await runGitDiff({
+    cwd,
+    maxBytes: 40,
+    execFileImpl: async () => ({ stdout }),
+  })
+  assert.equal(result.truncated, true)
+  assert.equal(result.bytes, 80)
+  assert.ok(Buffer.byteLength(result.diff, 'utf8') <= 40)
+  assert.equal(result.diff.includes('\uFFFD'), false)
+  const body = result.diff.split('\n… diff усечён')[0]
+  assert.ok(body.length > 0)
+  // for..of iterates code points: a lone surrogate would surface as its own char.
+  for (const char of body) assert.equal(char, '😀')
+})
+
 test('resolveSendFile allows files inside cwd and rejects outside paths', () => {
   const ok = resolveSendFile({ cwd, arg: 'report.pdf' })
   assert.equal(ok.ok, true)

@@ -24,6 +24,7 @@ import {
   SETTINGS_DEFAULTS,
   SETTINGS_JSON_PATH,
   SETTINGS_KEYS,
+  SETTINGS_SCHEMA_VERSION,
   createSettingsApi,
   loadSettings,
   mergeSettings,
@@ -425,13 +426,18 @@ test('loadSettings keeps valid values and drops unknown/invalid ones', (t) => {
   assert.deepEqual(loadSettings(file), { mode: 'errors', threads: false })
 })
 
-test('saveSettings writes atomically with mode 0600 and can be loaded back', (t) => {
+test('saveSettings writes the versioned overlay atomically with mode 0600', (t) => {
   const directory = tempDir(t)
   const file = join(directory, 'nested', 'config.json')
   const saved = saveSettings(file, { mode: 'mute', threads: false })
+  assert.equal(SETTINGS_SCHEMA_VERSION, 1)
   assert.deepEqual(saved, { mode: 'mute', threads: false })
   assert.deepEqual(loadSettings(file), saved)
-  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), saved)
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), {
+    version: SETTINGS_SCHEMA_VERSION,
+    values: saved,
+    unknown: {},
+  })
   assert.equal(statSync(file).mode & 0o777, 0o600)
   assert.deepEqual(
     readdirSync(join(directory, 'nested')).filter((name) => name.endsWith('.tmp')),
@@ -440,6 +446,7 @@ test('saveSettings writes atomically with mode 0600 and can be loaded back', (t)
 
   saveSettings(file, { mode: 'all' })
   assert.deepEqual(loadSettings(file), { mode: 'all' })
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).version, SETTINGS_SCHEMA_VERSION)
 })
 
 test('saveSettings rejects invalid values without touching the existing file', (t) => {
@@ -477,6 +484,184 @@ test('saveSettings tightens a pre-existing wider overlay directory', (t) => {
   assert.equal(statSync(overlay).mode & 0o777, 0o700, 'overlay directory must be tightened')
   assert.equal(statSync(file).mode & 0o777, 0o600)
   assert.deepEqual(loadSettings(file), { notify: false })
+})
+
+// ---------------------------------------------------------------------------
+// Overlay schema version: unknown data survives, future files are never rewritten
+// ---------------------------------------------------------------------------
+
+/** Logger stub that records `warn(...)` calls. */
+function warnLogger() {
+  const warnings = []
+  return { warnings, warn: (...args) => warnings.push(args) }
+}
+
+test('saveSettings migrates a legacy plain overlay and preserves its unknown keys', (t) => {
+  const directory = tempDir(t)
+  const file = join(directory, 'config.json')
+  writeFileSync(
+    file,
+    JSON.stringify({
+      mode: 'errors',
+      threads: false,
+      botToken: 'do-not-lose',
+      externalFlag: { keep: [1, 2] },
+      'some key': true,
+    }),
+  )
+  // Unknown keys never leak through the read API.
+  assert.deepEqual(loadSettings(file), { mode: 'errors', threads: false })
+
+  const saved = saveSettings(file, mergeSettings(loadSettings(file), { mode: 'mute' }))
+  assert.deepEqual(saved, { mode: 'mute', threads: false })
+  const written = JSON.parse(readFileSync(file, 'utf8'))
+  assert.deepEqual(written, {
+    version: SETTINGS_SCHEMA_VERSION,
+    values: { mode: 'mute', threads: false },
+    unknown: { botToken: 'do-not-lose', externalFlag: { keep: [1, 2] }, 'some key': true },
+  })
+  assert.deepEqual(loadSettings(file), { mode: 'mute', threads: false })
+  assert.equal(statSync(file).mode & 0o777, 0o600, 'migration keeps the atomic 0600 write')
+
+  // A second save keeps carrying the preserved data over.
+  saveSettings(file, { mode: 'all', threads: false })
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).unknown, written.unknown)
+})
+
+test('versioned overlay keeps unknown values and unknown top-level fields on save', (t) => {
+  const directory = tempDir(t)
+  const file = join(directory, 'config.json')
+  writeFileSync(
+    file,
+    `${JSON.stringify(
+      {
+        version: 1,
+        values: { mode: 'errors', threads: false, futureFlag: 'keep-me' },
+        unknown: { preserved: { nested: true }, botToken: 'keep-me-too' },
+        metadata: { writtenBy: 'a-newer-release' },
+      },
+      null,
+      2,
+    )}\n`,
+  )
+  assert.deepEqual(loadSettings(file), { mode: 'errors', threads: false })
+
+  saveSettings(file, { mode: 'all' })
+  const written = JSON.parse(readFileSync(file, 'utf8'))
+  assert.equal(written.version, SETTINGS_SCHEMA_VERSION)
+  assert.deepEqual(written.values, { mode: 'all' })
+  assert.deepEqual(written.unknown, {
+    preserved: { nested: true },
+    botToken: 'keep-me-too',
+    futureFlag: 'keep-me',
+  })
+  assert.deepEqual(written.metadata, { writtenBy: 'a-newer-release' })
+  assert.deepEqual(loadSettings(file), { mode: 'all' })
+})
+
+test('a newer schema version is preserved, refused and never overwritten', (t) => {
+  const directory = tempDir(t)
+  const file = join(directory, 'config.json')
+  const original = `${JSON.stringify(
+    { version: 99, values: { mode: 'mute', threads: false }, unknown: { fromFuture: true } },
+    null,
+    2,
+  )}\n`
+  writeFileSync(file, original)
+  // This release cannot know what a newer format means, so it must not guess.
+  assert.deepEqual(loadSettings(file), {})
+
+  const logger = warnLogger()
+  assert.throws(
+    () => saveSettings(file, { mode: 'all' }, { logger }),
+    (error) =>
+      error.code === 'SETTINGS_FUTURE_VERSION' &&
+      error.storedVersion === 99 &&
+      /99/.test(error.message) &&
+      /refusing to overwrite/.test(error.message),
+  )
+  assert.equal(readFileSync(file, 'utf8'), original, 'the future-version file is byte-for-byte intact')
+  assert.equal(logger.warnings.length, 1)
+  assert.match(String(logger.warnings[0][0]), /unsupported format version/)
+  assert.equal(logger.warnings[0][1], file)
+  assert.equal(String(logger.warnings[0][2]), '99')
+  assert.equal(logger.warnings[0][3], SETTINGS_SCHEMA_VERSION)
+})
+
+test('an unparseable or malformed version marker also blocks writes', (t) => {
+  const directory = tempDir(t)
+  for (const [index, stored] of [
+    { version: 'v2', values: { mode: 'mute' } },
+    { version: null, values: { mode: 'mute' } },
+    { version: 1.5, values: { mode: 'mute' } },
+    { version: 1, values: ['not', 'an', 'object'] },
+    { version: 1, values: {}, unknown: 'not-an-object' },
+  ].entries()) {
+    const file = join(directory, `config-${index}.json`)
+    const original = `${JSON.stringify(stored, null, 2)}\n`
+    writeFileSync(file, original)
+    assert.deepEqual(loadSettings(file), {}, `loadSettings must not interpret ${original}`)
+    assert.throws(() => saveSettings(file, { mode: 'all' }), /not supported by this release/)
+    assert.equal(readFileSync(file, 'utf8'), original, 'the unknown-format file must stay intact')
+  }
+})
+
+test('createSettingsApi answers 409 for a future-version overlay and keeps the file', async (t) => {
+  const file = join(tempDir(t), 'config.json')
+  const original = `${JSON.stringify({ version: 7, values: { mode: 'mute' }, unknown: { keep: 1 } })}\n`
+  writeFileSync(file, original)
+  const logger = warnLogger()
+  const api = createSettingsApi({ file, logger })
+
+  const res = await postSettings(api, { mode: 'all' })
+  assert.equal(res.statusCode, 409)
+  const payload = JSON.parse(res.body)
+  assert.equal(payload.ok, false)
+  assert.match(payload.error, /newer version/)
+  assert.equal(payload.storedVersion, 7)
+  assert.equal(payload.schemaVersion, SETTINGS_SCHEMA_VERSION)
+  assert.equal(readFileSync(file, 'utf8'), original)
+  assert.equal(logger.warnings.length, 1)
+})
+
+test('POST preserves legacy unknown keys and never exposes them through GET/POST values', async (t) => {
+  const file = join(tempDir(t), 'config.json')
+  writeFileSync(file, JSON.stringify({ mode: 'errors', botToken: 'legacy-secret', extra: 1 }))
+  const api = createSettingsApi({ file, getValues: () => loadSettings(file) })
+
+  const getRes = fakeResponse()
+  await api(fakeRequest({ method: 'GET', url: SETTINGS_JSON_PATH }), getRes)
+  assert.equal(getRes.statusCode, 200)
+  assert.deepEqual(JSON.parse(getRes.body).values, { mode: 'errors' })
+  assert.doesNotMatch(getRes.body, /legacy-secret/)
+
+  const postRes = await postSettings(api, { threads: false, botToken: 'new-secret' })
+  assert.equal(postRes.statusCode, 200)
+  const payload = JSON.parse(postRes.body)
+  assert.deepEqual(payload.values, { mode: 'errors', threads: false })
+  assert.equal(payload.values.botToken, undefined, 'unknown patch keys never enter the values map')
+  assert.equal(payload.ignored.length, 1)
+  assert.doesNotMatch(postRes.body, /legacy-secret|new-secret/)
+
+  const written = JSON.parse(readFileSync(file, 'utf8'))
+  assert.deepEqual(written.values, { mode: 'errors', threads: false })
+  assert.equal(written.unknown.botToken, 'legacy-secret')
+  assert.equal(written.unknown.extra, 1)
+  assert.doesNotMatch(readFileSync(file, 'utf8'), /new-secret/)
+  assert.equal(statSync(file).mode & 0o777, 0o600)
+})
+
+test('a corrupt overlay still loads as {} and a save replaces it with the versioned shape', (t) => {
+  const directory = tempDir(t)
+  const file = join(directory, 'config.json')
+  writeFileSync(file, '{oops')
+  assert.deepEqual(loadSettings(file), {})
+  saveSettings(file, { mode: 'mute' })
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), {
+    version: SETTINGS_SCHEMA_VERSION,
+    values: { mode: 'mute' },
+    unknown: {},
+  })
 })
 
 test('legacy createSettingsApi stays compatible with the DSH client integration', async (t) => {

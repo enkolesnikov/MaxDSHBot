@@ -20,7 +20,7 @@
  */
 import { randomUUID } from 'node:crypto'
 import { mkdirSync, readFileSync, statSync } from 'node:fs'
-import { writePrivateFile } from './lib/fs-safe.mjs'
+import { writePrivateFileAtomic } from './lib/fs-safe.mjs'
 
 import { createMaxClient, splitText, MAX_TEXT_LIMIT } from './lib/transport.mjs'
 import { DEFAULTS, normalizeConfig } from './lib/config.mjs'
@@ -1653,8 +1653,9 @@ export function apply(ctx, rawConfig = {}, deps = {}) {
       const { sent, failed, dropped, enqueued, ...outboxDurable } = outboxStats
       const snapshot = health.snapshot({ outbox: outboxStats, limiter: limiter?.snapshot?.() })
       state.setHealth({ ...snapshot, outbox: outboxDurable })
-      // Heartbeat can contain chat ids: private parent dirs (0700) and file 0600.
-      writePrivateFile(config.heartbeatFile, `${JSON.stringify(snapshot, null, 2)}\n`)
+      // Heartbeat can contain chat ids: private parent dirs (0700), file 0600.
+      // Atomic (tmp + fsync + rename) so a crash can never leave truncated JSON.
+      writePrivateFileAtomic(config.heartbeatFile, `${JSON.stringify(snapshot, null, 2)}\n`)
     } catch (error) {
       logger.debug('cannot write heartbeat file: %s', error?.message || String(error))
     }

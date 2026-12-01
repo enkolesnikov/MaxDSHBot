@@ -236,6 +236,94 @@ test('bumpWebhookHeadAttempts persists the counter immediately', () => {
   state.dispose()
 })
 
+test('takeWebhookHead removes exactly the head and keeps count/bytes exact', async () => {
+  const file = join(workspace, 'webhook-take-head.json')
+  const state = createState({ file, logger: { warn() {} } })
+  const first = { key: 'k1', update: { n: 1 }, at: 1 }
+  const second = { key: 'k2', update: { n: 2 }, at: 2 }
+  state.pushWebhookQueue(first, 200, 8 * 1024 * 1024, 64 * 1024)
+  state.pushWebhookQueue(second, 200, 8 * 1024 * 1024, 64 * 1024)
+  const firstBytes = Buffer.byteLength(JSON.stringify(first))
+  const secondBytes = Buffer.byteLength(JSON.stringify(second))
+  assert.equal(state.getWebhookQueueBytes(), firstBytes + secondBytes)
+
+  const head = state.takeWebhookHead()
+  assert.equal(head, first, 'take must return the exact head object')
+  assert.deepEqual(state.getWebhookQueue().map((entry) => entry.key), ['k2'])
+  assert.deepEqual(state.getWebhookQueueStats(), { depth: 1, bytes: secondBytes })
+  assert.equal(state.snapshot().depth, 1)
+
+  // The take is durable eventually (debounced save): the head disappears on disk.
+  await new Promise((resolve) => setTimeout(resolve, 320))
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).webhookQueue.map((entry) => entry.key), ['k2'])
+
+  assert.equal(state.takeWebhookHead(), second)
+  assert.deepEqual(state.getWebhookQueueStats(), { depth: 0, bytes: 0 })
+  assert.equal(state.takeWebhookHead(), undefined, 'an empty queue has no head')
+  state.dispose()
+})
+
+test('takeWebhookHead returns the attempt count of the entry it removed', () => {
+  const file = join(workspace, 'webhook-take-attempts.json')
+  const state = createState({ file, logger: { warn() {} } })
+  state.pushWebhookQueue({ key: 'x', update: { n: 1 }, at: 1 }, 200, 8 * 1024 * 1024, 64 * 1024)
+  assert.equal(state.bumpWebhookHeadAttempts(), 1)
+  const head = state.takeWebhookHead()
+  assert.equal(head.key, 'x')
+  assert.equal(head.attempts, 1, 'the taken entry must carry the attempts bumped while it was the head')
+  assert.equal(state.getWebhookQueue().length, 0)
+  state.dispose()
+})
+
+test('returnWebhookHead requeues only the taken entry at the front and saves attempts immediately', () => {
+  const file = join(workspace, 'webhook-return-head.json')
+  const state = createState({ file, logger: { warn() {} } })
+  const first = { key: 'k1', update: { n: 1 }, at: 1 }
+  const second = { key: 'k2', update: { n: 2 }, at: 2 }
+  state.pushWebhookQueue(first, 200, 8 * 1024 * 1024, 64 * 1024)
+  state.pushWebhookQueue(second, 200, 8 * 1024 * 1024, 64 * 1024)
+  const taken = state.takeWebhookHead()
+  taken.attempts = 1
+
+  assert.equal(state.returnWebhookHead(taken, { immediate: true }), 2)
+  const queue = state.getWebhookQueue()
+  assert.deepEqual(queue.map((entry) => entry.key), ['k1', 'k2'], 'only the failed entry is requeued, at the front')
+  assert.equal(queue[0].attempts, 1)
+  assert.equal(queue[1].attempts, undefined, 'a requeue must never modify another entry')
+  const expectedBytes = queue.reduce((sum, entry) => sum + Buffer.byteLength(JSON.stringify(entry)), 0)
+  assert.equal(state.getWebhookQueueBytes(), expectedBytes, 'byte accounting must include the bumped attempt field')
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).webhookQueue[0].attempts, 1, 'immediate:true must persist the attempt')
+
+  // Returning the same entry twice must not duplicate it.
+  assert.equal(state.returnWebhookHead(taken), 2)
+  assert.equal(state.getWebhookQueue().length, 2)
+  state.dispose()
+})
+
+test('pushes and overflow while a head is taken never remove the next entry', () => {
+  const file = join(workspace, 'webhook-inflight-push.json')
+  const state = createState({ file, logger: { warn() {} } })
+  const entry = (key) => ({ key, update: { key }, at: 1 })
+  state.pushWebhookQueue(entry('a'), 2, 8 * 1024 * 1024, 64 * 1024)
+  state.pushWebhookQueue(entry('b'), 2, 8 * 1024 * 1024, 64 * 1024)
+
+  const taken = state.takeWebhookHead()
+  assert.equal(taken.key, 'a')
+  // While `a` is processed two more updates arrive; the queue holds only [b].
+  assert.equal(state.pushWebhookQueue(entry('c'), 2, 8 * 1024 * 1024, 64 * 1024).dropped, 0)
+  assert.deepEqual(state.getWebhookQueue().map((item) => item.key), ['b', 'c'])
+  // A fourth update over the 2-entry cap evicts the oldest QUEUED entry (b) —
+  // never the in-flight `a` — and the eviction stays visible.
+  const overflow = state.pushWebhookQueue(entry('d'), 2, 8 * 1024 * 1024, 64 * 1024)
+  assert.equal(overflow.dropped, 1)
+  assert.deepEqual(state.getWebhookQueue().map((item) => item.key), ['c', 'd'])
+
+  // Finishing `a` removes nothing: the next take returns `c`, not `d`.
+  assert.equal(state.takeWebhookHead().key, 'c')
+  assert.deepEqual(state.getWebhookQueue().map((item) => item.key), ['d'])
+  state.dispose()
+})
+
 test('session anchors and message routing survive reloads', () => {
   const file = join(workspace, 'anchors.json')
   const first = createState({ file, logger: { warn() {} } })

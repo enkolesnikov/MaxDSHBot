@@ -29,6 +29,7 @@
 | **1.10** | P2 финал | webhook-runtime/deliver/fs-safe, workspace store, 0700, warn-логи, CDN-тест | ✅ реализовано |
 | **1.11** | MAX API 2026 | success:false, getMessage/getVideo, filename cap, admin-perms event | ✅ реализовано |
 | **1.12** | Техдолг 24.11 | auth admission, polling poison, webhook resubscribe, outbox eviction, transport/state hardening | ✅ реализовано |
+| **1.13** | Техдолг 24.11 (2) | atomic webhook drain, interactions timeout/audit, fs-safe symlinks+atomic heartbeat, settings version, diff bytes, voice cap | ✅ реализовано |
 | **1.11.1** | Hotfix | settings API: отказ от `connection.requestRejection` (удалён в DSH 0.2.3-alpha.1), `auth: 'required'`, регрессионный тест; 532 теста | ✅ реализовано |
 | 1.8+ | Backlog | полный распил `index.js`, observability, автопилот, Mini App, proxy, каталог | backlog |
 

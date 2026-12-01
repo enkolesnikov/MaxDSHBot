@@ -9,7 +9,9 @@
  *  - route registration/replacement on the DSH `webServer` service (a stale
  *    route left by an HMR generation is replaced, never double-registered);
  *  - the durable accept path (dedupe key, count/byte caps, save-before-200);
- *  - the drain loop with a poison-update dead-letter fence (3 attempts);
+ *  - the drain loop with an atomic take (the head is removed before processing,
+ *    so overflow evictions during an await can never remove the *next* update)
+ *    and a poison-update dead-letter fence (3 attempts);
  *  - the subscription generation guard (late API results from a previous
  *    generation are ignored);
  *  - the retry timer: it drains the queue and, while the webhook is active but
@@ -179,26 +181,46 @@ export function createWebhookRuntime({
   let nextSubscribeAttemptAt = 0
   // Lifetime counter surfaced in `/health` as `webhookDroppedTotal`.
   let webhookDroppedTotal = 0
+  // Dedupe key of the entry currently being processed. It is no longer in the
+  // durable queue (the drain took it), so a MAX replay that arrives mid-flight
+  // must be matched here instead of by the queue scan in accept.
+  let inFlightWebhookKey
   // A torn-down generation must never remove the shared subscription twice.
   let unsubscribeHandled = false
 
+  /**
+   * Drain the durable queue one update at a time.
+   *
+   * Each iteration atomically takes the head BEFORE awaiting `applyUpdate`, so
+   * the entry being processed is not in the queue anymore: a concurrent push
+   * that overflows the queue can only evict queued (not yet taken) updates, and
+   * the old `shift()`-after-await bug — removing whatever became the head while
+   * the loop was parked, i.e. the *next* update — is impossible by construction.
+   * The loop keeps taking heads until the queue is empty, so updates accepted
+   * during the drain are processed exactly once.
+   */
   async function drainWebhookQueue() {
     if (draining || !active) return
     draining = true
     try {
       for (;;) {
         if (isDisposed()) break
-        const queue = state.getWebhookQueue()
-        if (queue.length === 0) break
-        const entry = queue[0]
+        // Atomic take: exactly this entry leaves the queue, nothing else.
+        const entry = state.takeWebhookHead()
+        if (!entry) break
+        inFlightWebhookKey = entry.key
         try {
           await bot.applyUpdate(entry.update)
         } catch (error) {
           logger.warn('cannot process a webhook update: %s', error?.message || String(error))
           health.fail(error)
-          const attempts = state.bumpWebhookHeadAttempts()
+          // Bump the counter on the entry we actually took: after a concurrent
+          // push the queue head may be a different update.
+          const attempts = (Number(entry.attempts) || 0) + 1
+          entry.attempts = attempts
           if (attempts >= 3) {
-            state.shiftWebhookQueue()
+            // The entry is already out of the queue (taken): persist the
+            // removal/dead-letter instead of shifting whatever is head now.
             state.save()
             audit.write({
               kind: 'webhook',
@@ -210,16 +232,22 @@ export function createWebhookRuntime({
             logger.error?.('dropping poison webhook update after %d attempts: %s', attempts, error?.message || String(error))
             continue
           }
+          // Requeue exactly this entry at the front: nothing else is removed
+          // and newer accepted updates stay behind it.
+          state.returnWebhookHead(entry, { immediate: true })
           break
+        } finally {
+          if (inFlightWebhookKey === entry.key) inFlightWebhookKey = undefined
         }
-        const nextLength = state.shiftWebhookQueue()
+        const queueStats = state.getWebhookQueueStats?.() ?? { depth: state.getWebhookQueue().length, bytes: undefined }
         health.update({
-          webhookQueueDepth: nextLength,
-          webhookQueueBytes: state.getWebhookQueueBytes?.(),
+          webhookQueueDepth: queueStats.depth,
+          webhookQueueBytes: queueStats.bytes ?? state.getWebhookQueueBytes?.(),
           webhookLastProcessedAt: Date.now(),
         })
       }
     } finally {
+      inFlightWebhookKey = undefined
       draining = false
       const queueStats = state.getWebhookQueueStats?.() ?? { depth: state.getWebhookQueue().length, bytes: undefined }
       health.update({ webhookQueueDepth: queueStats.depth, webhookQueueBytes: queueStats.bytes })
@@ -231,6 +259,9 @@ export function createWebhookRuntime({
     if (isDisposed() || config.dryRun) return
     const key = bot.updateKey?.(update)
     if (key && state.hasProcessed(key)) return
+    // The head is out of the queue while it is being processed, so a replay
+    // delivered mid-drain must be matched against the in-flight entry here.
+    if (key && key === inFlightWebhookKey) return
     const queue = state.getWebhookQueue()
     if (key && queue.some((entry) => entry.key === key)) return
     if (queue.length >= config.webhookQueueMax) throw new Error('webhook queue is full')

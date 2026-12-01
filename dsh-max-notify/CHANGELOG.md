@@ -4,6 +4,40 @@ All notable changes to `dsh-max-notify` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.13.0] — 2026-12-02
+
+Закрытие техдолга 24.11 (пункты 1–6).
+
+### Fixed
+
+- **Webhook drain — атомарное снятие head.** `takeWebhookHead()` снимает ровно
+  текущую запись до `await`, успех ничего не сдвигает, ошибка возвращает эту же
+  запись в начало (`returnWebhookHead`) или dead-letter'ит после 3 попыток.
+  Переполнение очереди во время обработки больше не теряет следующий апдейт;
+  replay обрабатываемого апдейта не ставится в очередь повторно.
+- **Interactions:** у вопросов появился таймаут
+  (`questionTimeoutMs` → `approvalTimeoutMs` → 120 с; `0` = без таймера);
+  единый settlement guard (`settled`/`audited`) исключает двойной audit и
+  фальшивое «ответ дан в MAX» на abort/таймауте; `approvalTimeoutMs=0` больше
+  не оставляет pending навсегда — `cancelAll()`/dispose чистят всё.
+- **fs-safe:** симлинки для приватных каталогов/файлов отклоняются (`ELOOP`,
+  никакого `chmod` через ссылку), записи идут с `O_NOFOLLOW`;
+  `writePrivateFileAtomic()` (tmp 0600 + fsync + rename) используется для
+  heartbeat — крэш не оставит обрезанный JSON.
+- **Settings overlay:** версия схемы (`version: 1`), неизвестные ключи
+  сохраняются при записи, future-version файл не перезаписывается (POST → 409,
+  файл байт-в-байт), legacy plain-файлы грузятся и мигрируют при save.
+- **`runGitDiff`:** лимит теперь в байтах с резкой по границе UTF-8 code point
+  (кириллица больше не даёт до 4× лимита, без U+FFFD).
+- **Voice/STT:** тело ответа ограничено 1 МиБ (Content-Length + стриминг),
+  абсолютные пути в пользовательских ошибках заменены на basename; TTS не
+  трогали.
+
+### Docs / tests
+
+- `docs/tech-debt-2026-11-24.md`: пункты 1–6 закрыты, остаток 7–12.
+- 603 теста на Node 20/22/24, `REQUIRE_TLS_TESTS=1` — 0 skip.
+
 ## [1.12.0] — 2026-11-24
 
 Техдолг-аудит 24.11: три read-only аудита и шесть параллельных фиксов.

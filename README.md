@@ -18,7 +18,7 @@
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/github/license/enkolesnikov/MaxDSHBot?style=flat-square"/></a>
   <a href="https://github.com/deepseek-ai/deepseek-harness"><img alt="DSH" src="https://img.shields.io/badge/DSH-0.2.x-6C5CE7?style=flat-square"/></a>
   <a href="https://max.ru"><img alt="MAX" src="https://img.shields.io/badge/MAX-messenger-8B5CF6?style=flat-square"/></a>
-  <img alt="Tests" src="https://img.shields.io/badge/tests-568%20passed-2ecc71?style=flat-square"/>
+  <img alt="Tests" src="https://img.shields.io/badge/tests-603%20passed-2ecc71?style=flat-square"/>
   <a href="https://nodejs.org"><img alt="Node" src="https://img.shields.io/badge/node-%E2%89%A520-339933?style=flat-square&logo=nodedotjs&logoColor=white"/></a>
   <img alt="Runtime dependencies" src="https://img.shields.io/badge/runtime%20deps-0-brightgreen?style=flat-square"/>
   <a href="https://github.com/enkolesnikov/MaxDSHBot/stargazers"><img alt="Stars" src="https://img.shields.io/github/stars/enkolesnikov/MaxDSHBot?style=flat-square"/></a>
@@ -227,19 +227,19 @@ Comments API, `description` в `PATCH /chats/{id}`, `disable_link_preview` в
 - P2 закрыт полностью: `index.js` 2018→1711 строк (на 1.10; в 1.11.1 — 1705),
   модули webhook-runtime/deliver/fs-safe, единое хранилище workspace,
   0700-каталоги, warn-логи, тест-фейки, CDN-тест.
-- 568 тестов на Node 20/22/24 (текущее дерево; на 1.10 было 515).
+- 603 теста на Node 20/22/24 (текущее дерево; на 1.10 было 515).
 
 ## Техдолг 1.9
 
 - P2 аудита 17.11: дедупликация, LRU-кэши, наблюдаемость, лимитер,
   транспорт, конфиг/валидация, dryRun, teardown-тесты, CI TLS-контроль.
-- 568 тестов на Node 20/22/24 (текущее дерево; на 1.9 было 490).
+- 603 теста на Node 20/22/24 (текущее дерево; на 1.9 было 490).
 
 ## Техдолг 1.8
 
 - P1 аудита 17.11: webhook-лимиты и redaction, граница путей deliverables,
   строгий матчинг автономии, гонка outbox, lifecycle/HMR, CI-guard утечек.
-- 568 тестов на Node 20/22/24 (текущее дерево; на 1.8 было 435).
+- 603 теста на Node 20/22/24 (текущее дерево; на 1.8 было 435).
 
 ## Техдолг 1.7
 
@@ -381,6 +381,7 @@ Comments API, `description` в `PATCH /chats/{id}`, `disable_link_preview` в
 | `outboxEnabled` / `outboxMaxItems` / `outboxTtlHours` | `true` / `200` / `48` | durable-очередь |
 | `ratePerChatPerSecond` / `rateGlobalPerSecond` | `2` / `30` | глобальный лимитер |
 | `approvalTimeoutMs` | `120000` | таймаут approvals, `0` — ждать бесконечно |
+| `questionTimeoutMs` | `approvalTimeoutMs` | таймаут вопросов агента, `0` — без таймера (pending всё равно чистится на dispose) |
 | `approvalRememberTools` / `approvalRememberMs` | `[]` / `3600000` | «запомнить» только для явных инструментов |
 | `allowUnlistedUsers` | `false` | интерактив без allowlist (небезопасно) |
 | `incomingPerMinute` / `incomingBurst` | `30` / `10` | защита от флуда |
@@ -438,7 +439,7 @@ Comments API, `description` в `PATCH /chats/{id}`, `disable_link_preview` в
 | `client/client.js` | клиентская страница настроек (без сборки) |
 | `lib/observer.mjs`, `lib/policy.mjs` | события, дайджест, режимы, алерты бюджета |
 | `certs/ca-chain.pem` | Russian Trusted Sub CA + Root CA |
-| `test/` | 568 тестов (`node --test`) |
+| `test/` | 603 теста (`node --test`) |
 | `tools/` | `pair.mjs`, `send-test.mjs`, `smoke.mjs`, `webhook.mjs` |
 
 </details>
@@ -452,7 +453,7 @@ Comments API, `description` в `PATCH /chats/{id}`, `disable_link_preview` в
 - MAX markdown не поддерживает списки/таблицы: `- пункт` отрисуется текстом.
 - Fail-closed: без allowlist интерактив выключен (уведомления идут). `allowUnlistedUsers: true` открывает бота всем, кто знает чат.
 - Long polling — **один поллер на токен**; `tools/pair.mjs` конкурирует с плагином за события. Для production MAX рекомендует webhook (публичный HTTPS :443); включается через `transport: webhook`, см. раздел «Webhook» выше.
-- Approvals по умолчанию истекают через 120 с; `approvalTimeoutMs: 0` — ждать бесконечно.
+- Approvals по умолчанию истекают через 120 с; `approvalTimeoutMs: 0` — ждать бесконечно (pending чистится на dispose). Вопросы используют `questionTimeoutMs`, иначе `approvalTimeoutMs`.
 - Outbox гарантирует **at-least-once**: редкий повтор возможен при сбое между отправкой и записью ключа; типовые reload/батч закрыты дедупом.
 - Один `chatId` на строку `max-notify`; для нескольких получателей — отдельные профили/патчи.
 - Бюджет и алерты работают только когда Budget включён в настройках `dsh-cost-meter`.
@@ -462,7 +463,7 @@ Comments API, `description` в `PATCH /chats/{id}`, `disable_link_preview` в
 ## Проверка
 
 ```bash
-cd dsh-max-notify && npm test          # 568 unit tests
+cd dsh-max-notify && npm test          # 603 unit tests
 npm run check                          # синтаксис всех модулей
 node tools/smoke.mjs --env ../.env     # read-only: GET /me, state, outbox
 node tools/send-test.mjs "проверка"    # реальная отправка

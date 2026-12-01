@@ -673,6 +673,51 @@ export function createState({ file, logger, chatId } = {}) {
       return state.webhookQueue.length
     },
     /**
+     * Atomically remove and return the current head of the durable queue.
+     *
+     * This is the drain primitive: the caller gets exactly the entry it is
+     * about to process, already detached from the queue. Concurrent pushes —
+     * including overflow evictions that run while the caller awaits — can
+     * therefore never change *which* entry gets removed later. Byte counters
+     * follow the removed entry and the change is scheduled for a save.
+     * Returns `undefined` when the queue is empty.
+     *
+     * The returned value is the queue's own entry object (so `key`, `update`
+     * and a previously bumped `attempts` are visible); a failed processing
+     * attempt must hand the same object back through `returnWebhookHead()`.
+     */
+    takeWebhookHead() {
+      if (state.webhookQueue.length === 0) return undefined
+      const head = state.webhookQueue.shift()
+      webhookQueueBytes -= sizeOfWebhookEntry(head)
+      // Defensive: a corrupted byte counter must never go negative and poison
+      // later cap decisions.
+      if (webhookQueueBytes < 0) webhookQueueBytes = 0
+      saveSoon()
+      return head
+    },
+    /**
+     * Failure path: put a previously taken entry back at the FRONT of the
+     * queue. Exactly one entry is inserted and no other entry is removed, so a
+     * poison update can never silently displace a newer accepted update.
+     * `immediate: true` writes synchronously (attempt counting must survive a
+     * crash); the default debounces like every other mutation.
+     *
+     * A duplicate call for an entry that is already queued is a no-op, so a
+     * retry can never duplicate an update. Returns the resulting queue depth.
+     */
+    returnWebhookHead(entry, { immediate = false } = {}) {
+      if (!validWebhookEntry(entry)) return state.webhookQueue.length
+      if (state.webhookQueue.includes(entry)) return state.webhookQueue.length
+      state.webhookQueue.unshift(entry)
+      const size = measureWebhookEntry(entry)
+      webhookEntrySizes.set(entry, size)
+      webhookQueueBytes += size
+      if (immediate) save()
+      else saveSoon()
+      return state.webhookQueue.length
+    },
+    /**
      * Bump the head's attempt counter. Writes immediately by default: this is
      * the dead-letter accuracy path (index.js drops after 3 attempts), so a
      * 250 ms debounce could lose the count on a crash. Pass

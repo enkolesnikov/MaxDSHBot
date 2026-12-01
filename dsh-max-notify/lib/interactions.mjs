@@ -31,6 +31,15 @@ const APPROVAL_TARGET = 'approval/request'
 /** Chat -> pending question tokens. Bounded: old chats are evicted LRU. */
 const QUESTIONS_BY_CHAT_MAX = 500
 
+/** What a pending card is edited to when the plugin is torn down mid-flight. */
+const STALE_CARD_TEXT = {
+  approval: '♻️ **Плагин перезагружен** — прими решение в GUI.',
+  question: '♻️ **Плагин перезагружен** — ответь в GUI.',
+}
+
+/** Question timeout when neither `questionTimeoutMs` nor `approvalTimeoutMs` is set. */
+const QUESTION_TIMEOUT_FALLBACK_MS = 120000
+
 function callbackButton(text, payload) {
   return { type: 'callback', text, payload: JSON.stringify(payload) }
 }
@@ -59,6 +68,15 @@ export function createInteractions({ client, config, logger, target, resolveTitl
   const questionChannel = config?.questionChannel ?? 'both'
   function approvalTimeoutMs() {
     return Math.max(0, Number(config?.approvalTimeoutMs) || 0)
+  }
+  /**
+   * Questions share the approval timeout unless a dedicated one is configured:
+   * `questionTimeoutMs` wins, then `approvalTimeoutMs`, then two minutes.
+   * `0` disables the timer; dispose/abort still settle the pending record.
+   */
+  function questionTimeoutMs() {
+    const value = config?.questionTimeoutMs ?? config?.approvalTimeoutMs ?? QUESTION_TIMEOUT_FALLBACK_MS
+    return Math.max(0, Number(value) || 0)
   }
   const rememberTools = new Set(Array.isArray(config?.approvalRememberTools) ? config.approvalRememberTools : [])
   const rememberMs = Math.max(1000, Number(config?.approvalRememberMs) || 60 * 60 * 1000)
@@ -124,6 +142,58 @@ export function createInteractions({ client, config, logger, target, resolveTitl
 
   function allAnswered(record) {
     return record.questions.every((question) => record.answers.has(question.id))
+  }
+
+  /**
+   * Terminal bookkeeping shared by approvals and questions.
+   *
+   * Exactly one path may settle a record: the race winner, a MAX callback, an
+   * abort, the timeout timer or dispose. The `settled`/`audited` guards make
+   * the later paths no-ops, so a record never writes a second audit entry,
+   * edits a truthful card into a fake one or resolves the host promise twice.
+   *
+   * @param {object} record pending interaction.
+   * @param {string} outcome terminal outcome (`allowed-once`, `rejected`,
+   *   `cancelled`, `unavailable`, `answered`, `timeout`, `gui`).
+   * @param {{writeAudit?: boolean, source?: string}} [options]
+   * @returns {boolean} true when this call settled the record.
+   */
+  function settle(record, outcome, { writeAudit = false, source } = {}) {
+    if (!record || record.settled) return false
+    record.settled = true
+    record.outcome = outcome
+    if (record.timer) {
+      clearTimeout(record.timer)
+      record.timer = undefined
+    }
+    pending.delete(record.token)
+    state?.removePendingCard?.(record.token)
+    if (record.kind === 'question') dropQuestionToken(record)
+    if (writeAudit && !record.audited) {
+      record.audited = true
+      if (record.kind === 'approval') audit?.approve?.({ tool: record.toolName, outcome, source })
+      else audit?.question?.({ outcome, source, questions: record.questions.length })
+    }
+    if (record.kind === 'approval') record.resolve(outcome)
+    else record.resolve({ answers: answersArray(record) })
+    return true
+  }
+
+  /**
+   * Settle every pending interaction exactly once and mark its card stale.
+   * `dispose()` uses this; it is also exposed so the host (or a test) can drop
+   * pending cards deliberately.
+   * @returns {number} number of settled records.
+   */
+  function cancelAll() {
+    const records = [...pending.values()]
+    for (const record of records) {
+      if (!settle(record, 'cancelled')) continue
+      if (record.messageId) void editCard(record.messageId, STALE_CARD_TEXT[record.kind])
+    }
+    pending.clear()
+    questionsByChat.clear()
+    return records.length
   }
 
   // ── approvals ────────────────────────────────────────────────────────────
@@ -217,67 +287,85 @@ export function createInteractions({ client, config, logger, target, resolveTitl
       return guiPromise
     }
 
-    const record = { kind: 'approval', token, messageId, chatId: target?.chatId, toolName, resolve: undefined }
+    const record = {
+      kind: 'approval',
+      token,
+      messageId,
+      chatId: target?.chatId,
+      toolName,
+      resolve: undefined,
+      settled: false,
+      audited: false,
+      outcome: undefined,
+      timer: undefined,
+    }
     const chatPromise = new Promise((resolve) => {
       record.resolve = resolve
     })
     pending.set(token, record)
     state?.addPendingCard?.({ token, kind: 'approval', messageId, chatId: target?.chatId })
 
-    let timer
+    // The timer settles the record itself (through the same guard as the answer
+    // paths), so a timeout can never race a late callback into a second audit
+    // entry or a second card edit.
     const timeoutMs = approvalTimeoutMs()
-    const timeoutPromise =
-      timeoutMs > 0
-        ? new Promise((resolve) => {
-            timer = setTimeout(() => resolve({ from: 'timeout' }), timeoutMs)
-            timer.unref?.()
-          })
-        : undefined
+    if (timeoutMs > 0) {
+      record.timer = setTimeout(() => {
+        if (!settle(record, 'rejected', { writeAudit: true, source: 'timeout' })) return
+        void guiPromise.catch(() => {})
+        void editCard(messageId, formatApprovalResult({ outcome: 'rejected', toolName, by: 'timeout' }))
+        logger?.warn?.('MAX approval timed out after %d ms for %s (rejected)', timeoutMs, toolName)
+      }, timeoutMs)
+      record.timer.unref?.()
+    }
 
     const onAbort = () => {
-      if (pending.get(token) === record) {
-        pending.delete(token)
-        state?.removePendingCard?.(token)
-        audit?.approve?.({ tool: record.toolName, outcome: 'cancelled', source: 'abort' })
-        record.resolve('cancelled')
-      }
+      // Settle and audit exactly once; the race below then returns the recorded
+      // outcome without touching the card again.
+      if (!settle(record, 'cancelled', { writeAudit: true, source: 'abort' })) return
+      void editCard(messageId, formatApprovalResult({ outcome: 'cancelled', toolName }))
     }
     request?.signal?.addEventListener?.('abort', onAbort, { once: true })
+    if (request?.signal?.aborted) onAbort()
+
+    // The plugin was torn down while the card was being sent: `dispose()` could
+    // not see this record yet, so settle it here instead of leaking it.
+    if (disposed) {
+      void guiPromise.catch(() => {})
+      if (settle(record, 'cancelled')) void editCard(messageId, STALE_CARD_TEXT.approval)
+      request?.signal?.removeEventListener?.('abort', onAbort)
+      return 'cancelled'
+    }
 
     try {
       const guiOutcome = guiPromise.then(
         (outcome) => ({ from: 'gui', outcome }),
         (error) => ({ from: 'gui-error', error }),
       )
-      const racers = [chatPromise.then((outcome) => ({ from: 'chat', outcome })), guiOutcome]
-      if (timeoutPromise) racers.push(timeoutPromise)
-      const winner = await Promise.race(racers)
-      // A reload already marked the card stale; do not overwrite it.
-      if (disposed) return winner.from === 'chat' ? winner.outcome : 'cancelled'
-
-      if (winner.from === 'timeout') {
-        void guiPromise.catch(() => {})
-        await editCard(messageId, formatApprovalResult({ outcome: 'rejected', toolName, by: 'timeout' }))
-        audit?.approve?.({ tool: toolName, outcome: 'rejected', source: 'timeout' })
-        logger?.warn?.('MAX approval timed out after %d ms for %s (rejected)', timeoutMs, toolName)
-        return 'rejected'
-      }
+      const winner = await Promise.race([
+        chatPromise.then((outcome) => ({ from: 'chat', outcome })),
+        guiOutcome,
+      ])
       if (winner.from === 'chat') {
+        // A MAX callback, an abort or the timeout timer settled the record and
+        // already wrote its single audit entry and card edit.
         void guiPromise.catch(() => {})
-        await editCard(messageId, formatApprovalResult({ outcome: winner.outcome, toolName, by: 'max' }))
-        if (!record.audited) audit?.approve?.({ tool: toolName, outcome: winner.outcome, source: 'max' })
-        return winner.outcome
+        return record.outcome ?? winner.outcome
+      }
+      if (record.settled) {
+        void guiPromise.catch(() => {})
+        return record.outcome ?? 'cancelled'
       }
       if (winner.from === 'gui-error') {
+        settle(record, 'unavailable', { writeAudit: true, source: 'gui-error' })
         await editCard(messageId, formatApprovalResult({ outcome: 'unavailable', toolName }))
-        audit?.approve?.({ tool: toolName, outcome: 'unavailable', source: 'gui-error' })
         throw winner.error
       }
+      settle(record, winner.outcome, { writeAudit: true, source: 'gui' })
       await editCard(messageId, formatApprovalResult({ outcome: winner.outcome, toolName, by: 'gui' }))
-      audit?.approve?.({ tool: toolName, outcome: winner.outcome, source: 'gui' })
       return winner.outcome
     } finally {
-      if (timer) clearTimeout(timer)
+      if (record.timer) clearTimeout(record.timer)
       pending.delete(token)
       state?.removePendingCard?.(token)
       request?.signal?.removeEventListener?.('abort', onAbort)
@@ -381,6 +469,10 @@ export function createInteractions({ client, config, logger, target, resolveTitl
       answers: new Map(),
       messageId: undefined,
       resolve: undefined,
+      settled: false,
+      audited: false,
+      outcome: undefined,
+      timer: undefined,
     }
 
     try {
@@ -409,14 +501,33 @@ export function createInteractions({ client, config, logger, target, resolveTitl
     state?.addPendingCard?.({ token, kind: 'question', messageId: record.messageId, chatId: target?.chatId })
     addQuestionToken(record)
 
+    // Questions are bounded in time too: an unanswered card must not keep the
+    // host request (and the agent turn) pending forever. `0` disables the timer;
+    // dispose/abort still clean the record up.
+    const timeoutMs = questionTimeoutMs()
+    if (timeoutMs > 0) {
+      record.timer = setTimeout(() => {
+        if (!settle(record, 'timeout', { writeAudit: true, source: 'timeout' })) return
+        void guiPromise.catch(() => {})
+        void editCard(record.messageId, '⏳ **Вопрос истёк** — ответь в GUI.')
+        logger?.warn?.('MAX question timed out after %d ms, answering from GUI', timeoutMs)
+      }, timeoutMs)
+      record.timer.unref?.()
+    }
+
     const onAbort = () => {
-      if (pending.get(token) === record) {
-        pending.delete(token)
-        dropQuestionToken(record)
-        record.resolve({ answers: answersArray(record) })
-      }
+      if (!settle(record, 'cancelled', { writeAudit: true, source: 'abort' })) return
+      void editCard(record.messageId, '⏹ **Вопрос отменён** — ответь в GUI.')
     }
     request?.signal?.addEventListener?.('abort', onAbort, { once: true })
+    if (request?.signal?.aborted) onAbort()
+
+    if (disposed) {
+      void guiPromise.catch(() => {})
+      if (settle(record, 'cancelled')) void editCard(record.messageId, STALE_CARD_TEXT.question)
+      request?.signal?.removeEventListener?.('abort', onAbort)
+      return { answers: answersArray(record) }
+    }
 
     try {
       const guiOutcome = guiPromise.then(
@@ -427,24 +538,42 @@ export function createInteractions({ client, config, logger, target, resolveTitl
         chatPromise.then((answer) => ({ from: 'chat', answer })),
         guiOutcome,
       ])
-      if (disposed) return { answers: answersArray(record) }
+      if (record.settled && record.outcome !== 'answered') {
+        // Timeout / abort / dispose settled the record and edited its card.
+        void guiPromise.catch(() => {})
+        return { answers: answersArray(record) }
+      }
+      if (disposed) {
+        void guiPromise.catch(() => {})
+        return { answers: answersArray(record) }
+      }
       if (winner.from === 'chat') {
         void guiPromise.catch(() => {})
+        // The MAX answer path only journals the answers; the card is edited
+        // exactly once here, so a late answer cannot overwrite a cancelled or
+        // expired card with a fake "answered in MAX" text.
         if (isPlanReview(record)) {
           const first = record.questions[0]
           await editCard(record.messageId, planAnswerText(record, record.answers.get(first.id)))
         } else {
           await editCard(record.messageId, `✅ **Ответ отправлен из MAX**\n\n${truncate(describeAnswers(record), 800)}`)
         }
-        return winner.answer
+        return { answers: answersArray(record) }
+      }
+      if (record.settled) {
+        void guiPromise.catch(() => {})
+        return { answers: answersArray(record) }
       }
       if (winner.from === 'gui-error') {
+        settle(record, 'unavailable')
         await editCard(record.messageId, '⚠️ GUI не ответил')
         throw winner.error
       }
+      settle(record, 'gui')
       await editCard(record.messageId, '✅ Ответ дан (GUI)')
       return winner.answer
     } finally {
+      if (record.timer) clearTimeout(record.timer)
       pending.delete(token)
       state?.removePendingCard?.(token)
       dropQuestionToken(record)
@@ -479,16 +608,8 @@ export function createInteractions({ client, config, logger, target, resolveTitl
     applyTextAnswer(record, value)
 
     if (allAnswered(record)) {
-      if (isPlanReview(record)) {
-        const first = record.questions[0]
-        await editCard(record.messageId, planAnswerText(record, record.answers.get(first.id)))
-      } else {
-        await editCard(record.messageId, `✅ **Ответ отправлен из MAX**\n\n${truncate(describeAnswers(record), 800)}`)
-      }
-      pending.delete(token)
-      state?.removePendingCard?.(token)
-      dropQuestionToken(record)
-      record.resolve({ answers: answersArray(record) })
+      // Journal only; `handleQuestions` edits the answered card exactly once.
+      settle(record, 'answered')
     } else {
       await editCard(record.messageId, renderQuestionCard(record))
     }
@@ -562,13 +683,15 @@ export function createInteractions({ client, config, logger, target, resolveTitl
     }
 
     if (data.t === 'ap') {
-      pending.delete(record.token)
-      state?.removePendingCard?.(record.token)
       const allowed = data.v === 'allow' || data.v === 'allow-always'
       const remembered = data.v === 'allow-always' && record.toolName
       if (remembered) {
         state?.setApprovalRule?.(record.toolName, Date.now() + rememberMs)
       }
+      const settled = settle(record, allowed ? 'allowed-once' : 'rejected', {
+        writeAudit: true,
+        source: remembered ? 'max-remember' : 'max',
+      })
       try {
         await client.answerCallback(callbackId, {
           notification: remembered ? '✅ Разрешено и запомнено' : allowed ? '✅ Разрешено' : '⛔ Отклонено',
@@ -576,21 +699,16 @@ export function createInteractions({ client, config, logger, target, resolveTitl
       } catch (error) {
         logger?.debug?.('cannot answer approval callback: %s', error?.message || String(error))
       }
-      await editCard(
-        record.messageId,
-        formatApprovalResult({
-          outcome: allowed ? 'allowed-once' : 'rejected',
-          toolName: record.toolName,
-          by: 'max',
-        }) + (remembered ? '\n\n♾️ Правило запомнено для этого инструмента.' : ''),
-      )
-      record.audited = true
-      audit?.approve?.({
-        tool: record.toolName,
-        outcome: allowed ? 'allowed-once' : 'rejected',
-        source: remembered ? 'max-remember' : 'max',
-      })
-      record.resolve(allowed ? 'allowed-once' : 'rejected')
+      if (settled) {
+        await editCard(
+          record.messageId,
+          formatApprovalResult({
+            outcome: allowed ? 'allowed-once' : 'rejected',
+            toolName: record.toolName,
+            by: 'max',
+          }) + (remembered ? '\n\n♾️ Правило запомнено для этого инструмента.' : ''),
+        )
+      }
       return true
     }
 
@@ -600,20 +718,13 @@ export function createInteractions({ client, config, logger, target, resolveTitl
     const option = options[data.oi]
     if (option) record.answers.set(question.id, { selected: [option.label] })
     if (allAnswered(record)) {
-      pending.delete(record.token)
-      state?.removePendingCard?.(record.token)
-      dropQuestionToken(record)
+      // Journal the answer and settle; `handleQuestions` edits the card once.
+      settle(record, 'answered')
       try {
         await client.answerCallback(callbackId, { notification: '✅ Ответ отправлен' })
       } catch (error) {
         logger?.debug?.('cannot answer question callback: %s', error?.message || String(error))
       }
-      if (isPlanReview(record)) {
-        await editCard(record.messageId, planAnswerText(record, record.answers.get(question.id)))
-      } else {
-        await editCard(record.messageId, `✅ **Ответ отправлен из MAX**\n\n${truncate(describeAnswers(record), 800)}`)
-      }
-      record.resolve({ answers: answersArray(record) })
     } else {
       try {
         await client.answerCallback(callbackId, { notification: 'Принято' })
@@ -627,22 +738,8 @@ export function createInteractions({ client, config, logger, target, resolveTitl
 
   function dispose() {
     disposed = true
-    for (const record of pending.values()) {
-      state?.removePendingCard?.(record.token)
-      if (record.messageId) {
-        void editCard(
-          record.messageId,
-          record.kind === 'approval'
-            ? '♻️ **Плагин перезагружен** — прими решение в GUI.'
-            : '♻️ **Плагин перезагружен** — ответь в GUI.',
-        )
-      }
-      if (record.kind === 'approval') record.resolve('cancelled')
-      else if (record.kind === 'question') record.resolve({ answers: answersArray(record) })
-    }
-    pending.clear()
-    questionsByChat.clear()
+    cancelAll()
   }
 
-  return { handleApproval, handleQuestions, handleCallback, tryAnswerText, dispose, APPROVAL_TARGET }
+  return { handleApproval, handleQuestions, handleCallback, tryAnswerText, cancelAll, dispose, APPROVAL_TARGET }
 }

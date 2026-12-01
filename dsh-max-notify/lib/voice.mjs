@@ -15,6 +15,10 @@ export const VOICE_PROMPT_LIMIT = 4000
 export const DEFAULT_VOICE_MODEL = 'whisper-1'
 export const DEFAULT_VOICE_MAX_BYTES = 25 * 1024 * 1024
 export const DEFAULT_VOICE_TIMEOUT_MS = 60000
+/** Upper bound for the STT HTTP response body; longer bodies are rejected. */
+export const VOICE_RESPONSE_MAX_BYTES = 1024 * 1024
+
+const RESPONSE_TOO_LARGE = 'ответ STT слишком большой'
 
 const TRANSCRIPTIONS_PATH = '/audio/transcriptions'
 
@@ -47,6 +51,107 @@ function scrub(message, apiKey) {
   const text = String(message ?? '')
   const key = typeof apiKey === 'string' ? apiKey : ''
   return key === '' ? text : text.split(key).join('<redacted>')
+}
+
+/**
+ * Replace a local file path with its basename in user-facing text. Absolute
+ * paths must not leak into MAX messages or logs; the short name is enough to
+ * identify the attachment.
+ * @param {string} message
+ * @param {string} filePath
+ * @returns {string}
+ */
+function scrubLocalPath(message, filePath) {
+  const text = String(message ?? '')
+  const path = typeof filePath === 'string' ? filePath : ''
+  if (path === '') return text
+  const name = basename(path)
+  if (name === '' || name === path) return text
+  return text.split(path).join(name)
+}
+
+/** Error detail for a local file operation: no api key, no absolute path. */
+function fileErrorDetail(error, apiKey, filePath) {
+  return scrubLocalPath(scrub(error?.message ?? String(error ?? ''), apiKey), filePath)
+}
+
+/** Read a `content-length` header without trusting exotic mock responses. */
+function declaredContentLength(response) {
+  try {
+    const headers = response?.headers
+    if (!headers || typeof headers.get !== 'function') return null
+    const raw = headers.get('content-length')
+    if (raw === null || raw === undefined || String(raw).trim() === '') return null
+    const value = Number.parseInt(String(raw), 10)
+    return Number.isFinite(value) ? value : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Read the response body while enforcing a byte cap. Supports real fetch
+ * responses (stream / arrayBuffer / text) and the simple fakes used in tests;
+ * returns `{}` when the object exposes no readable body so the caller can fall
+ * back to `json()`.
+ * @param {object} response
+ * @param {number} limit
+ * @returns {Promise<{text?: string, tooLarge?: boolean}>}
+ */
+async function readLimitedResponseText(response, limit) {
+  const body = response?.body
+  if (body && typeof body.getReader === 'function') {
+    const reader = body.getReader()
+    const decoder = new TextDecoder('utf-8')
+    const parts = []
+    let total = 0
+    let overflow = false
+    try {
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        if (!value || typeof value.byteLength !== 'number') continue
+        total += value.byteLength
+        if (total > limit) {
+          overflow = true
+          break
+        }
+        parts.push(decoder.decode(value, { stream: true }))
+      }
+    } finally {
+      if (overflow) {
+        try {
+          await reader.cancel()
+        } catch {
+          // best effort: the body is being discarded anyway
+        }
+      } else {
+        try {
+          if (typeof reader.releaseLock === 'function') reader.releaseLock()
+        } catch {
+          // lock state is irrelevant once the body has been consumed
+        }
+      }
+    }
+    if (overflow) return { tooLarge: true }
+    parts.push(decoder.decode())
+    return { text: parts.join('') }
+  }
+
+  if (typeof response?.arrayBuffer === 'function') {
+    const buffer = await response.arrayBuffer()
+    const bytes = Number(buffer?.byteLength)
+    if (Number.isFinite(bytes) && bytes > limit) return { tooLarge: true }
+    return { text: new TextDecoder('utf-8').decode(new Uint8Array(buffer)) }
+  }
+
+  if (typeof response?.text === 'function') {
+    const text = String((await response.text()) ?? '')
+    if (Buffer.byteLength(text, 'utf8') > limit) return { tooLarge: true }
+    return { text }
+  }
+
+  return {}
 }
 
 /**
@@ -151,10 +256,10 @@ export async function transcribeAudio({
   try {
     info = await stat(filePath)
   } catch (error) {
-    if (error?.code === 'ENOENT') return { ok: false, error: `Файл не найден: ${filePath}` }
-    return { ok: false, error: `Не удалось прочитать файл: ${scrub(error?.message, key)}` }
+    if (error?.code === 'ENOENT') return { ok: false, error: `Файл не найден: ${basename(filePath)}` }
+    return { ok: false, error: `Не удалось прочитать файл: ${fileErrorDetail(error, key, filePath)}` }
   }
-  if (!info.isFile()) return { ok: false, error: `Не файл: ${filePath}` }
+  if (!info.isFile()) return { ok: false, error: `Не файл: ${basename(filePath)}` }
   if (info.size > limit) {
     return { ok: false, error: `Файл больше лимита: ${info.size} > ${limit} байт` }
   }
@@ -163,7 +268,7 @@ export async function transcribeAudio({
   try {
     buffer = await readFile(filePath)
   } catch (error) {
-    return { ok: false, error: `Не удалось прочитать файл: ${scrub(error?.message, key)}` }
+    return { ok: false, error: `Не удалось прочитать файл: ${fileErrorDetail(error, key, filePath)}` }
   }
   if (buffer.length === 0) return { ok: false, error: 'Файл пуст' }
   if (buffer.length > limit) {
@@ -212,11 +317,20 @@ export async function transcribeAudio({
   const status = Number(response.status) || 0
   const ok = typeof response.ok === 'boolean' ? response.ok : status >= 200 && status < 300
 
+  // Cap the response body before consuming it: an STT transcript is small, so a
+  // multi-megabyte (or unbounded) body is either a broken proxy or an attack.
+  const declared = declaredContentLength(response)
+  if (declared !== null && declared > VOICE_RESPONSE_MAX_BYTES) {
+    return { ok: false, error: RESPONSE_TOO_LARGE }
+  }
+
   let raw = ''
   let payload
   try {
-    if (typeof response.text === 'function') {
-      raw = String((await response.text()) ?? '')
+    const bodyRead = await readLimitedResponseText(response, VOICE_RESPONSE_MAX_BYTES)
+    if (bodyRead.tooLarge === true) return { ok: false, error: RESPONSE_TOO_LARGE }
+    if (typeof bodyRead.text === 'string') {
+      raw = bodyRead.text
       if (raw.trim() !== '') {
         try {
           payload = JSON.parse(raw)
@@ -226,7 +340,7 @@ export async function transcribeAudio({
       }
     }
     // Fake/non-standard responses may only expose json(); a real Response has
-    // already been consumed by text() above, so this call fails harmlessly.
+    // already been consumed above, so this call fails harmlessly.
     if (payload === undefined && typeof response.json === 'function') {
       try {
         payload = await response.json()
