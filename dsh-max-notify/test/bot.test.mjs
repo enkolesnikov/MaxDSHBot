@@ -757,6 +757,39 @@ test('bot_added and bot_removed keep their log behavior without update.user', as
   assert.equal(client.sent.length, 0)
 })
 
+test('polling bot_added/bot_removed without user advances the marker and dedupes replays', async () => {
+  const logs = []
+  const logger = {
+    info: (...args) => logs.push(['info', ...args]),
+    warn: (...args) => logs.push(['warn', ...args]),
+    debug() {},
+  }
+  const updates = [
+    { update_type: 'bot_added', timestamp: 10, chat_id: 321 },
+    { update_type: 'bot_removed', timestamp: 11, chat_id: 321 },
+  ]
+  const client = createFakeClient()
+  client.getUpdates = async (params) =>
+    params.marker === undefined ? { updates: [], marker: 5 } : { updates, marker: 12 }
+  const state = createMemoryState()
+  const { runtime } = runtimeStub()
+  const bot = createBot({ client, config: config(), logger, state, runtime })
+
+  await bot.pollOnce()
+  const first = await bot.pollOnce()
+  assert.deepEqual(first, { primed: false, count: 2, handled: 2 })
+  assert.equal(state.marker, 12)
+  assert.deepEqual(logs, [
+    ['info', 'bot added to MAX chat %s', 321],
+    ['warn', 'bot removed from MAX chat %s', 321],
+  ])
+
+  // At-least-once redelivery of the same payload must not duplicate the logs.
+  const replay = await bot.pollOnce()
+  assert.equal(replay.handled, 0)
+  assert.equal(logs.length, 2)
+})
+
 test('/health, /version and /ping answer with runtime data', async () => {
   const health = {
     snapshot: () => ({

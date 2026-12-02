@@ -22,6 +22,7 @@
 | Сентябрь 2026 | Опубликована OpenAPI-спецификация: [max-messenger/api-schema](https://github.com/max-messenger/api-schema) |
 | Октябрь 2026 | Событие `bot_admin_permissions_changed` (только webhook); выпущен официальный навык для AI-агентов [max-messenger/max-agents-skill](https://github.com/max-messenger/max-agents-skill) |
 | Ноябрь 2026 | В ответах с `success: false` появилось поле `code`; у `bot_added` удалено поле `user`; ограничение длины имени файла при загрузке; уточнён `notify` |
+| 10.12.2026 | У `bot_added` **и `bot_removed`** больше не передаётся объект `user` (кто добавил/удалил бота). Плагин от `user` в этих событиях не зависит: использует только `chat_id`, а dedupe-ключ строится по `timestamp` |
 
 ## Домен, TLS и токен
 
@@ -66,9 +67,9 @@ HTTP 200 означает «запрос дошёл и обработан», н�
 - **`POST /chats/{chatId}/members` ограничен с 09.09.2026.** Публично
   детали ограничения не расписаны; для интеграций это значит: не строить
   сценарии на массовом добавлении участников.
-- **`bot_added.user` удалён (ноябрь 2026).** В `GET /updates` при
-  `update_type=bot_added` больше не возвращается объект `User`
-  (и свойство `user` убрано из объекта `Update` для этого типа).
+- **`bot_added.user` и `bot_removed.user` удалены.** С ноября 2026 объект
+  `User` не возвращается у `bot_added`, с **10.12.2026** — и у `bot_removed`
+  (анонс MAX от 02.12.2026). Свойство `user` убрано из `Update` для этих типов.
   У `bot_started` поле `user` осталось.
 - **`type=photo` больше не поддерживается** в `POST /uploads` — использовать
   `type=image`.

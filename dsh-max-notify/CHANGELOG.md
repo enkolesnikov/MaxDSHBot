@@ -4,6 +4,25 @@ All notable changes to `dsh-max-notify` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.14.1] — 2026-12-02
+
+Совместимость с анонсом MAX от 02.12.2026: с **10.12.2026** события
+`bot_added` и `bot_removed` больше не передают объект `user`.
+
+### Проверено
+
+- Плагин уже не зависит от `user` в этих событиях: обработчик логирует только
+  `chat_id`, dedupe-ключ строится по `timestamp`; `user` нужен только
+  `bot_started`, где он остался.
+- Добавлен регрессионный тест: polling-батч `bot_added` + `bot_removed` без
+  `user` обрабатывается, маркер двигается, повторная доставка не дублирует
+  логи (at-least-once).
+- `docs/max-api-2026.md`: хронология и раздел про удалённые поля обновлены.
+
+### Tests
+
+613 тестов на Node 20/22/24, `REQUIRE_TLS_TESTS=1` — 0 skip.
+
 ## [1.14.0] — 2026-12-02
 
 Эксплуатационный техдолг: лимитер, единый список настроек, тестовые фейки.
