@@ -77,6 +77,12 @@ Published on npm: https://www.npmjs.com/package/dsh-max-notify
   budget alerts (80/100 by default) fire once per period and survive reloads.
   `costMeterFile`, `budgetAlertEnabled`, `budgetAlertThresholds` configure it.
 
+## DSH compatibility
+
+- Supports DSH 0.2.2-rc.1+ (0.2.x) and 0.3.0-rc.4+ (0.3.x); verified on
+  **0.3.0-rc.4** and **0.2.3-alpha.2**. On 0.3 the webhook route declares
+  `auth: 'anonymous'` (the handler authenticates the MAX secret).
+
 ## MAX API 2026
 
 MAX changed a lot in 2026: `platform-api2.max.ru` plus the Russian Trusted

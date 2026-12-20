@@ -16,7 +16,7 @@
   <a href="https://www.npmjs.com/package/dsh-max-notify"><img alt="npm downloads" src="https://img.shields.io/npm/dm/dsh-max-notify?style=flat-square&label=downloads"/></a>
   <a href="https://github.com/enkolesnikov/MaxDSHBot/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/enkolesnikov/MaxDSHBot?style=flat-square&label=release"/></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/github/license/enkolesnikov/MaxDSHBot?style=flat-square"/></a>
-  <a href="https://github.com/deepseek-ai/deepseek-harness"><img alt="DSH" src="https://img.shields.io/badge/DSH-0.2.x-6C5CE7?style=flat-square"/></a>
+  <a href="https://github.com/deepseek-ai/deepseek-harness"><img alt="DSH" src="https://img.shields.io/badge/DSH-0.3.x-6C5CE7?style=flat-square"/></a>
   <a href="https://max.ru"><img alt="MAX" src="https://img.shields.io/badge/MAX-messenger-8B5CF6?style=flat-square"/></a>
   <img alt="Tests" src="https://img.shields.io/badge/tests-613%20passed-2ecc71?style=flat-square"/>
   <a href="https://nodejs.org"><img alt="Node" src="https://img.shields.io/badge/node-%E2%89%A520-339933?style=flat-square&logo=nodedotjs&logoColor=white"/></a>
@@ -199,6 +199,12 @@ MAX будет сам присылать обновления на публич�
 Если webServer/secret/public URL не сконфигурированы, плагин откатывается на
 long polling и пишет warning в лог. Официальная документация MAX:
 [webhooks](https://dev.max.ru/docs-api/methods/POST/subscriptions).
+
+## Совместимость с DSH
+
+- Поддерживаются DSH 0.2.2-rc.1+ (0.2.x) и 0.3.0-rc.4+ (0.3.x); проверено
+  на **0.3.0-rc.4** и **0.2.3-alpha.2**. На 0.3 webhook-маршрут объявляет
+  `auth: 'anonymous'` (аутентификация по MAX-секрету в обработчике).
 
 ## MAX API 2026
 

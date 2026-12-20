@@ -4,6 +4,39 @@ All notable changes to `dsh-max-notify` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.15.0] — 2026-12-21
+
+Совместимость с DSH **0.3.0-rc.4**.
+
+### Fixed
+
+- **`engines.dsh`:** диапазон расширен до
+  `>=0.2.2-rc.1 <0.3.0-0 || >=0.3.0-rc.4 <0.4.0-0` — DSH 0.3.0-rc.4 больше не
+  отклоняет плагин как `incompatible-version`; плагины 0.2.x по-прежнему
+  поддерживаются (проверок по `includePrerelease`).
+- **Webhook-маршрут:** на DSH 0.3 маршрут без явной политики получает
+  `auth: 'required'`, поэтому внешние POST от MAX падали в 401 до обработчика.
+  Маршрут теперь объявляет `auth: 'anonymous'`, а аутентификацию выполняет сам
+  обработчик по `X-Max-Bot-Api-Secret` (constant-time). Settings API остаётся
+  `auth: 'required'`.
+
+### Verified on 0.3.0-rc.4
+
+- Сервисы хоста: `sessionController`, `sessionTitle`, `workspaceRegistry`,
+  `schedule`, `planMode`, `approval`, `commands`, `agents`, `connection`,
+  `webServer` — присутствуют; сигнатуры используемых методов совпадают.
+- События: `session/event`, `session/disposed`, `agent/assistant-stream`,
+  `agent/error`, `tools/pre-execute`, `subagent/end`, `goal/changed` — есть.
+- Client slot `plugins.bundle.config` и загрузка `dsh-max-notify/client.js`
+  в boot-графе — работают.
+- Live: плагин активен (bundle без ошибки), settings 200 с cookie / 401 без,
+  webhook без секрета доходит до обработчика (JSON 401), запись настроек 200.
+
+### Tests
+
+613 тестов на Node 20/22/24; добавлена проверка `auth: 'anonymous'` у
+webhook-маршрута.
+
 ## [1.14.1] — 2026-12-02
 
 Совместимость с анонсом MAX от 02.12.2026: с **10.12.2026** события

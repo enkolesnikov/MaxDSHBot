@@ -201,9 +201,10 @@ test('webhook accept is durable: save happens before 200, route is registered, r
     assert.equal(runtime.active, true)
     assert.equal(config.polling, false, 'a registered webhook must disable long polling')
     const route = webServer.exact.get(config.webhookPath)
-    assert.ok(route, 'the fake webServer must hold the exact webhook route')
-    assert.equal(route.kind, 'exact')
-    assert.equal(webServer.registered.filter((item) => item.path === config.webhookPath).length, 1)
+        assert.ok(route, 'the fake webServer must hold the exact webhook route')
+        assert.equal(route.kind, 'exact')
+        assert.equal(route.auth, 'anonymous')
+        assert.equal(webServer.registered.filter((item) => item.path === config.webhookPath).length, 1)
     // A second registration on the same generation is a no-op success.
     assert.equal(runtime.registerWebhook(webServer, fake.ctx), true)
     assert.equal(webServer.registered.filter((item) => item.path === config.webhookPath).length, 1)

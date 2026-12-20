@@ -334,7 +334,10 @@ export function createWebhookRuntime({
         logger,
         maxBytes: config.webhookEntryBytesMax ?? WEBHOOK_BODY_BYTES_MAX,
       })
-      const disposeRoute = registerRoute(webServer, { kind: 'exact', path: config.webhookPath, handler }, logger)
+      // MAX delivers webhooks without a DSH cookie; DSH 0.3 defaults an
+      // undeclared route to auth:'required'. The handler authenticates the
+      // request itself with the MAX webhook secret.
+      const disposeRoute = registerRoute(webServer, { kind: 'exact', path: config.webhookPath, auth: 'anonymous', handler }, logger)
       routeDispose = () => {
         try {
           disposeRoute()

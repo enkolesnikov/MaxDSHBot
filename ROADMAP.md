@@ -1,8 +1,8 @@
 # Дорожная карта `dsh-max-notify`
 
-Текущая версия: **1.14.0** (техдолг: лимитер, настройки, тестовые фейки).
-План рассчитан на DSH 0.2.x: проверено на **0.2.3-alpha.2** (Node 24.22+),
-`engines.dsh` — `>=0.2.2-rc.1 <0.3.0-0`.
+Текущая версия: **1.15.0** (совместимость с DSH 0.3.0-rc.4).
+Проверено на DSH **0.3.0-rc.4** (и на 0.2.3-alpha.2), Node 24.22+;
+`engines.dsh` — `>=0.2.2-rc.1 <0.3.0-0 || >=0.3.0-rc.4 <0.4.0-0`.
 
 Цель: из «уведомлятора + пульта» сделать надёжный продукт: доставка без
 потерь/дублей, approvals без зависаний, безопасные дефолты, полное управление
@@ -32,6 +32,8 @@
 | **1.12** | Техдолг 24.11 | auth admission, polling poison, webhook resubscribe, outbox eviction, transport/state hardening | ✅ реализовано |
 | **1.13** | Техдолг 24.11 (2) | atomic webhook drain, interactions timeout/audit, fs-safe symlinks+atomic heartbeat, settings version, diff bytes, voice cap | ✅ реализовано |
 | **1.14** | Техдолг 24.11 (3) | limiter cap/O(n)/idle eviction, единый SETTINGS_KEYS, миграция тестовых фейков | ✅ реализовано |
+| **1.14.1** | MAX API | `bot_added`/`bot_removed` без `user` (с 10.12.2026) | ✅ реализовано |
+| **1.15** | DSH 0.3 | engines.dsh для 0.3.0-rc.4, webhook `auth: anonymous` | ✅ реализовано |
 | 1.8+ | Backlog | полный распил `index.js`, observability, автопилот, Mini App, proxy, каталог | backlog |
 
 ## 0.6 — сделано
