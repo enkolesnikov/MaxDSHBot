@@ -16,9 +16,9 @@
   <a href="https://www.npmjs.com/package/dsh-max-notify"><img alt="npm downloads" src="https://img.shields.io/npm/dm/dsh-max-notify?style=flat-square&label=downloads"/></a>
   <a href="https://github.com/enkolesnikov/MaxDSHBot/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/enkolesnikov/MaxDSHBot?style=flat-square&label=release"/></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/github/license/enkolesnikov/MaxDSHBot?style=flat-square"/></a>
-  <a href="https://github.com/deepseek-ai/deepseek-harness"><img alt="DSH" src="https://img.shields.io/badge/DSH-0.3.x-6C5CE7?style=flat-square"/></a>
+  <a href="https://github.com/deepseek-ai/deepseek-harness"><img alt="DSH" src="https://img.shields.io/badge/DSH-0.4.x-6C5CE7?style=flat-square"/></a>
   <a href="https://max.ru"><img alt="MAX" src="https://img.shields.io/badge/MAX-messenger-8B5CF6?style=flat-square"/></a>
-  <img alt="Tests" src="https://img.shields.io/badge/tests-613%20passed-2ecc71?style=flat-square"/>
+  <img alt="Tests" src="https://img.shields.io/badge/tests-618%20passed-2ecc71?style=flat-square"/>
   <a href="https://nodejs.org"><img alt="Node" src="https://img.shields.io/badge/node-%E2%89%A520-339933?style=flat-square&logo=nodedotjs&logoColor=white"/></a>
   <img alt="Runtime dependencies" src="https://img.shields.io/badge/runtime%20deps-0-brightgreen?style=flat-square"/>
   <a href="https://github.com/enkolesnikov/MaxDSHBot/stargazers"><img alt="Stars" src="https://img.shields.io/github/stars/enkolesnikov/MaxDSHBot?style=flat-square"/></a>
@@ -202,9 +202,13 @@ long polling и пишет warning в лог. Официальная докум�
 
 ## Совместимость с DSH
 
-- Поддерживаются DSH 0.2.2-rc.1+ (0.2.x) и 0.3.0-rc.4+ (0.3.x); проверено
-  на **0.3.0-rc.4** и **0.2.3-alpha.2**. На 0.3 webhook-маршрут объявляет
-  `auth: 'anonymous'` (аутентификация по MAX-секрету в обработчике).
+- Поддерживаются DSH 0.2.2-rc.1+ (0.2.x), 0.3.0-rc.4+ (0.3.x) и 0.4.0-rc.2+
+  (0.4.x); проверено на **0.4.0-rc.2**, **0.3.0-rc.4** и **0.2.3-alpha.2**.
+  На 0.4 пути workspace берутся из `workspaceRegistry.environments.mainDirectory()`,
+  `/new` передаёт `workspaceId` (а не `cwd`), поиск использует
+  `sessionController.searchStream` (fallback на `search` для 0.2/0.3).
+  На 0.3+ webhook-маршрут объявляет `auth: 'anonymous'` (аутентификация по
+  MAX-секрету в обработчике).
 
 ## MAX API 2026
 
@@ -233,19 +237,19 @@ Comments API, `description` в `PATCH /chats/{id}`, `disable_link_preview` в
 - P2 закрыт полностью: `index.js` 2018→1711 строк (на 1.10; в 1.11.1 — 1705),
   модули webhook-runtime/deliver/fs-safe, единое хранилище workspace,
   0700-каталоги, warn-логи, тест-фейки, CDN-тест.
-- 613 тестов на Node 20/22/24 (текущее дерево; на 1.10 было 515).
+- 618 тестов на Node 20/22/24 (текущее дерево; на 1.10 было 515).
 
 ## Техдолг 1.9
 
 - P2 аудита 17.11: дедупликация, LRU-кэши, наблюдаемость, лимитер,
   транспорт, конфиг/валидация, dryRun, teardown-тесты, CI TLS-контроль.
-- 613 тестов на Node 20/22/24 (текущее дерево; на 1.9 было 490).
+- 618 тестов на Node 20/22/24 (текущее дерево; на 1.9 было 490).
 
 ## Техдолг 1.8
 
 - P1 аудита 17.11: webhook-лимиты и redaction, граница путей deliverables,
   строгий матчинг автономии, гонка outbox, lifecycle/HMR, CI-guard утечек.
-- 613 тестов на Node 20/22/24 (текущее дерево; на 1.8 было 435).
+- 618 тестов на Node 20/22/24 (текущее дерево; на 1.8 было 435).
 
 ## Техдолг 1.7
 
@@ -445,7 +449,7 @@ Comments API, `description` в `PATCH /chats/{id}`, `disable_link_preview` в
 | `client/client.js` | клиентская страница настроек (без сборки) |
 | `lib/observer.mjs`, `lib/policy.mjs` | события, дайджест, режимы, алерты бюджета |
 | `certs/ca-chain.pem` | Russian Trusted Sub CA + Root CA |
-| `test/` | 613 тестов (`node --test`) |
+| `test/` | 618 тестов (`node --test`) |
 | `tools/` | `pair.mjs`, `send-test.mjs`, `smoke.mjs`, `webhook.mjs` |
 
 </details>
@@ -469,7 +473,7 @@ Comments API, `description` в `PATCH /chats/{id}`, `disable_link_preview` в
 ## Проверка
 
 ```bash
-cd dsh-max-notify && npm test          # 613 unit tests
+cd dsh-max-notify && npm test          # 618 unit tests
 npm run check                          # синтаксис всех модулей
 node tools/smoke.mjs --env ../.env     # read-only: GET /me, state, outbox
 node tools/send-test.mjs "проверка"    # реальная отправка

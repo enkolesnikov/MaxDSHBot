@@ -79,8 +79,12 @@ Published on npm: https://www.npmjs.com/package/dsh-max-notify
 
 ## DSH compatibility
 
-- Supports DSH 0.2.2-rc.1+ (0.2.x) and 0.3.0-rc.4+ (0.3.x); verified on
-  **0.3.0-rc.4** and **0.2.3-alpha.2**. On 0.3 the webhook route declares
+- Supports DSH 0.2.2-rc.1+ (0.2.x), 0.3.0-rc.4+ (0.3.x) and 0.4.0-rc.2+
+  (0.4.x); verified on **0.4.0-rc.2**, **0.3.0-rc.4** and **0.2.3-alpha.2**.
+  On 0.4 workspace directories come from
+  `workspaceRegistry.environments.mainDirectory()`, `/new` passes `workspaceId`
+  (not `cwd`), and search uses `sessionController.searchStream` (falling back
+  to `search` on 0.2/0.3). On 0.3+ the webhook route declares
   `auth: 'anonymous'` (the handler authenticates the MAX secret).
 
 ## MAX API 2026
@@ -113,19 +117,19 @@ What v1.11 changed in the client:
 - Full P2 closure: index 2018→1711 lines (as of 1.10; 1705 in 1.11.1),
   webhook-runtime/deliver/fs-safe modules, single workspace store, 0700 dirs,
   warn logs, shared test fakes, CDN test.
-- 613 tests on Node 20/22/24 (current tree; 515 at 1.10).
+- 618 tests on Node 20/22/24 (current tree; 515 at 1.10).
 
 ## Tech-debt 1.9
 
 - P2 audit 17.11: dedupe, LRU caches, observability, limiter, transport,
   config validation, full dryRun, teardown tests, CI TLS requirement.
-- 613 tests on Node 20/22/24 (current tree; 490 at 1.9).
+- 618 tests on Node 20/22/24 (current tree; 490 at 1.9).
 
 ## Tech-debt 1.8
 
 - P1 audit 17.11: webhook byte caps + redaction, deliverable path boundary,
   strict autonomy matching, outbox race, lifecycle/HMR, CI leak guard.
-- 613 tests on Node 20/22/24 (current tree; 435 at 1.8).
+- 618 tests on Node 20/22/24 (current tree; 435 at 1.8).
 
 ## Tech-debt 1.7
 
@@ -218,7 +222,7 @@ tarball (`npm pack`, 55 files).
 | `tools/webhook.mjs` | `status` / `subscribe` / `unsubscribe` CLI |
 | `README.md`, `CHANGELOG.md`, `LICENSE` | docs and MIT license |
 | `install.sh` | **repo only** (not in the npm tarball): `dsh plugin --profile <p> add link:<dir>` |
-| `test/*.test.mjs` | **repo only** (not shipped): `node --test`, 613 tests |
+| `test/*.test.mjs` | **repo only** (not shipped): `node --test`, 618 tests |
 
 ## Config
 

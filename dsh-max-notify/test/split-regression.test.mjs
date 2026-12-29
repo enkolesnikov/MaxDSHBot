@@ -372,14 +372,18 @@ test('preferred workspace: /workspace N writes the single store and /new reads i
   const services = {
     webServer,
     workspaceRegistry: {
-      list: () => [{ id: 'ws-1', path: workspaceDir, title: 'Split workspace' }],
+      // DSH 0.4 shape: no Workspace.path; the directory lives in the default
+      // environment and a Session joins the workspace only via workspaceId.
+      list: () => [{ id: 'ws-1', defaultEnvironmentId: 'env-1', title: 'Split workspace' }],
+      environments: { mainDirectory: (id) => (id === 'env-1' ? workspaceDir : undefined) },
+      resolveByPath: async (path) => (path === workspaceDir ? { id: 'ws-1' } : undefined),
     },
     sessionController: {
       async list() {
         return { items: [] }
       },
-      async create({ cwd }) {
-        created.push(cwd)
+      async create(request) {
+        created.push(request)
         return { sessionId: 'session-split-new' }
       },
     },
@@ -420,7 +424,11 @@ test('preferred workspace: /workspace N writes the single store and /new reads i
     assert.ok(picked.text.includes(workspaceDir), 'the selection reply must mention the workspace path')
 
     const newSession = await sendCommand('/new', 'split-mid-new')
-    assert.deepEqual(created, [workspaceDir], '/new must use the workspace stored by /workspace through the runtime getter')
+    assert.deepEqual(
+      created,
+      [{ workspaceId: 'ws-1' }],
+      '/new must pass the workspaceId (DSH 0.4 no longer groups a Session by cwd)',
+    )
     assert.ok(newSession.text.includes(workspaceDir), 'the created-session reply must show the preferred cwd')
   } finally {
     await fake.disposeEffects()

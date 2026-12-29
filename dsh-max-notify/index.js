@@ -55,6 +55,8 @@ import { formatBytes, resolveSendFile, runGitDiff } from './lib/workspace-tools.
 import { createIncoming } from './lib/incoming.mjs'
 import { resolveSessionDir } from './lib/create-session.mjs'
 import { archivedIdsOf, filterArchivedSessions } from './lib/sessions.mjs'
+import { searchSessionsCompat } from './lib/session-search.mjs'
+import { workspaceDirectory, workspaceIdForPath } from './lib/workspace-compat.mjs'
 import { createLimiter } from './lib/limits.mjs'
 import { createLruMap } from './lib/lru.mjs'
 import { isTopLevelSession } from './lib/session-kind.mjs'
@@ -631,20 +633,16 @@ export function apply(ctx, rawConfig = {}, deps = {}) {
 
   async function searchSessions(query) {
     const controller = getService('sessionController')
-    if (!controller?.search) return { ok: false, error: 'поиск недоступен' }
-    try {
-      const value = await controller.search({ query }, AbortSignal.timeout(15000))
-      const items = await Promise.all(
-        (value?.items ?? []).map(async (item) => ({
-          sessionId: item.sessionId,
-          snippet: item.snippet,
-          title: titleFor(String(item.sessionId)) ?? (await coldTitle(item.sessionId)),
-        })),
-      )
-      return { ok: true, items, hasMore: value?.hasMore === true }
-    } catch (error) {
-      return { ok: false, error: error?.message || String(error) }
-    }
+    const found = await searchSessionsCompat(controller, query)
+    if (!found.ok) return { ok: false, error: found.error }
+    const items = await Promise.all(
+      (found.items ?? []).map(async (item) => ({
+        sessionId: item.sessionId,
+        snippet: item.snippet,
+        title: titleFor(String(item.sessionId)) ?? (await coldTitle(item.sessionId)),
+      })),
+    )
+    return { ok: true, items, hasMore: found.hasMore === true }
   }
 
   async function archiveSession(sessionId) {
@@ -676,7 +674,7 @@ export function apply(ctx, rawConfig = {}, deps = {}) {
     try {
       return registry.list().map((workspace) => ({
         id: workspace.id,
-        path: workspace.path,
+        path: workspaceDirectory(registry, workspace),
         title: workspace.title,
       }))
     } catch {
@@ -689,7 +687,7 @@ export function apply(ctx, rawConfig = {}, deps = {}) {
     if (!registry?.create) return { ok: false, error: 'workspace-сервис недоступен' }
     try {
       const workspace = await registry.create(path, title)
-      return { ok: true, path: workspace?.path, title: workspace?.title }
+      return { ok: true, path: workspaceDirectory(registry, workspace) ?? path, title: workspace?.title }
     } catch (error) {
       return { ok: false, error: error?.message || String(error) }
     }
@@ -1083,7 +1081,10 @@ export function apply(ctx, rawConfig = {}, deps = {}) {
       return { ok: false, error: `не удалось создать папку ${cwd}: ${error?.message || String(error)}` }
     }
     try {
-      const value = await controller.create({ cwd })
+      // On DSH 0.4 `cwd` no longer puts a new Session into a workspace; pass
+      // the matching workspaceId when the target directory is a workspace.
+      const workspaceId = await workspaceIdForPath(getService('workspaceRegistry'), cwd)
+      const value = await controller.create(workspaceId ? { workspaceId } : { cwd })
       return { ok: true, sessionId: value?.sessionId, cwd }
     } catch (error) {
       logger.warn('sessionController.create failed: %s', error?.message || String(error))
@@ -1717,5 +1718,4 @@ export function apply(ctx, rawConfig = {}, deps = {}) {
     })
   }
 }
-
 

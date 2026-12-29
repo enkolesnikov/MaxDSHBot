@@ -4,6 +4,49 @@ All notable changes to `dsh-max-notify` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.16.0] — 2026-12-30
+
+Совместимость с DSH **0.4.0-rc.2**.
+
+### Fixed
+
+- **`engines.dsh`:** добавлен диапазон
+  `>=0.4.0-rc.2 <0.5.0-0`; 0.2.x и 0.3.x остаются поддержаны. DSH 0.4 больше не
+  отклоняет плагин как `incompatible-version`.
+- **Workspace environments (0.4):** `Workspace.path` удалён. `/workspace` и
+  ответ `/workspace add` берут каталог из
+  `workspaceRegistry.environments.mainDirectory(defaultEnvironmentId)`, с
+  fallback на legacy `workspace.path` для 0.2/0.3.
+- **`/new`:** на 0.4 `cwd` больше не помещает сессию в workspace. Плагин
+  резолвит каталог через `workspaceRegistry.resolveByPath()` и передаёт
+  `workspaceId`; если workspace не найден — передаёт `cwd` как раньше.
+- **`/search`:** unary `sessionController.search` удалён в 0.4. Добавлен
+  `searchSessionsCompat`: unary-вызов на 0.2/0.3, `searchStream`
+  (`matches`/`done`) на 0.4+; при недоступном индексе — понятная ошибка.
+
+### Verified on 0.4.0-rc.2
+
+- Guides v0.3.0-rc.4…v0.4.0-rc.2: затронуты поверхностей плагина — workspace
+  environments/identity (`workspace.path` → environments, `workspaceId`),
+  `session/search` → `session/searchStream`; остальные изменения (CUA, forge,
+  timer, credentials, compaction, subagent) плагин не использует.
+- Сервисы/события/слоты: `sessionController` (list/projections/resolveAgent/
+  create/prompt/cancel/rename/fork/selectModel), `workspaceRegistry`
+  (list/create/archive/pin/environments), `schedule` (list/edit),
+  `sessionTitle`, `webServer`, `connection`; события `session/event`,
+  `session/disposed`, `agent/assistant-stream`, `agent/error`,
+  `tools/pre-execute`, `subagent/end`, `goal/changed`; слот
+  `plugins.bundle.config`.
+- Live: bundle активен, settings 200 с cookie / 401 без, webhook доходит до
+  обработчика, `/workspace` показывает реальные каталоги, `/new` создаёт
+  сессию в workspace.
+
+### Tests
+
+618 тестов на Node 20/22/24; новые `test/compat-040.test.mjs` (unary search,
+searchStream, недоступный индекс, environments, resolveByPath) и обновлённый
+workspace-сценарий с `workspaceId`.
+
 ## [1.15.0] — 2026-12-21
 
 Совместимость с DSH **0.3.0-rc.4**.
